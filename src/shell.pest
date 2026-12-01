@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT
+
+// Grammar of one input line. parser.rs turns the matched rules into ast.rs types.
+// Only a placeholder for now: words split by spaces (enough for stages 1-2).
+// Rules to add step by step, roughly one per ast.rs type:
+//   list         pipeline (chain_op pipeline)*
+//   chain_op     ";" | "&&" | "||"
+//   pipeline     command ("|" command)*
+//   command      assignment* (word | redirect)+
+//   assignment   NAME "=" word
+//   redirect     redirect_op word
+//   redirect_op  ">>" | ">" | "2>>" | "2>" | "&>"
+//   word         (single_quoted | double_quoted | variable | plain)+, no spaces inside
+//   variable     "$" NAME | "${" NAME "}" | "$?"
+
+line = { SOI ~ word* ~ EOI }
+
+word = @{ (!WHITESPACE ~ ANY)+ }
+
+// Spaces between tokens are skipped automatically
+WHITESPACE = _{ " " | "\t" }
