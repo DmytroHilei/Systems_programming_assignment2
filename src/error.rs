@@ -15,29 +15,37 @@ pub const STATUS_NOT_FOUND: i32 = 127; // No such command
 #[derive(Debug)]
 pub enum ShellError {
     Parse(String),           // The line does not match the grammar
-    Usage(String),           // Builtin called wrongly, e.g. `cd a b`
+    Usage(String),           // Builtin called wrongly, e.g. "cd: too many arguments"
     CommandNotFound(String), // Not a builtin and not in $PATH
+    NotExecutable(String),   // Found, but no permission to run it
     AliasLoop(String),       // Alias expands to itself
-    Io(io::Error),           // Any failed system call (open, spawn, read_dir, ...)
+    Io(String, io::Error),   // A failed system call + what we were doing ("cd: nope")
 }
 
 impl ShellError {
     // Which $? this error gives.
+    // No `_ =>` arm: adding a variant without a status is a compile error.
     pub fn status(&self) -> i32 {
-        todo!()
+        match self {
+            ShellError::Parse(_) | ShellError::Usage(_) => STATUS_USAGE,
+            ShellError::CommandNotFound(_) => STATUS_NOT_FOUND,
+            ShellError::NotExecutable(_) => STATUS_NOT_EXECUTABLE,
+            ShellError::AliasLoop(_) | ShellError::Io(_, _) => STATUS_FAILURE,
+        }
     }
 }
 
-// Message printed to stderr.
+// Message printed to stderr, without the "rshell: " prefix (the printer adds it).
+// Implementing Display also gives .to_string() and lets "{}" print a ShellError.
 impl fmt::Display for ShellError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
-    }
-}
-
-// Lets `?` turn io::Error into ShellError.
-impl From<io::Error> for ShellError {
-    fn from(e: io::Error) -> Self {
-        ShellError::Io(e)
+        match self {
+            ShellError::Parse(msg) => write!(f, "syntax error: {msg}"),
+            ShellError::Usage(msg) => write!(f, "{msg}"),
+            ShellError::CommandNotFound(name) => write!(f, "{name}: command not found"),
+            ShellError::NotExecutable(name) => write!(f, "{name}: permission denied"),
+            ShellError::AliasLoop(name) => write!(f, "{name}: alias expands to itself"),
+            ShellError::Io(context, err) => write!(f, "{context}: {err}"),
+        }
     }
 }

@@ -63,6 +63,9 @@ fn status_code(status: ExitStatus) -> i32 {
 }
 
 // Prints the error to stderr and returns its status.
-fn report(err: &ShellError, stderr: &mut dyn Write) -> i32 {
-    todo!()
+// The only place that adds the "rshell: " prefix.
+pub fn report(err: &ShellError, stderr: &mut dyn Write) -> i32 {
+    // If even stderr fails there is nowhere left to complain, so the result is ignored
+    let _ = writeln!(stderr, "rshell: {err}");
+    err.status()
 }
