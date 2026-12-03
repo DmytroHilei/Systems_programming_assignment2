@@ -2,7 +2,7 @@
 
 //! REPL: read a line, run it, repeat.
 //!   prompt -> readline -> run_line (parse, expand, exec) -> next prompt
-//! Stage 1-2 can use std::io::stdin().read_line; rustyline comes in at stage 3.
+//! Plain std::io::stdin().read_line for now; rustyline comes in at stage 3.
 
 // Skeleton stage: remove once the functions are written.
 #![allow(dead_code, unused_variables)]
@@ -12,9 +12,8 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use rshell::error::ShellError;
-use rshell::exec::{report, run_single};
-use rshell::expand::{Expanded, expand_plain};
+use rshell::exec::{report, run_list};
+use rshell::parser::parse;
 use rshell::shell::Shell;
 
 const HISTORY_FILE: &str = ".rshell_history"; // Kept in $HOME
@@ -86,32 +85,16 @@ fn install_sigint_handler() -> io::Result<()> {
     Ok(())
 }
 
-// Runs one line and stores its $?.
-// Errors are printed here; they never stop the REPL.
+// Parses one line and runs it. run_list stores $? itself.
+// Errors are printed here or below; they never stop the REPL.
 fn run_line(shell: &mut Shell, line: &str) {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    if words.is_empty() {
-        return; // Empty line: nothing ran, $? stays as it was
+    match parse(line) {
+        Ok(Some(list)) => {
+            run_list(&list, shell);
+        }
+        Ok(None) => {} // Empty line: nothing ran, $? stays as it was
+        Err(e) => shell.last_status = report(&e, &mut io::stderr()), // Syntax error: 2
     }
-    shell.last_status = match run_words(&words, shell) {
-        Ok(status) => status,
-        Err(e) => report(&e, &mut io::stderr()),
-    };
-}
-
-// Stage 2: expand every word (~ . *), then run the command.
-// Replaced by parser::parse + exec::run_list once the grammar exists.
-fn run_words(words: &[&str], shell: &mut Shell) -> Result<i32, ShellError> {
-    let mut argv = Vec::new();
-    for word in words {
-        argv.extend(expand_plain(word, shell)?); // One word can become many (*.rs)
-    }
-    let cmd = Expanded {
-        assignments: Vec::new(),
-        argv,
-        redirects: Vec::new(),
-    };
-    run_single(&cmd, shell)
 }
 
 // Prompt text: current folder with $HOME shown as ~, e.g. "~/dir $ ".

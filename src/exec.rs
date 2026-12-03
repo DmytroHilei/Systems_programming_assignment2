@@ -11,10 +11,10 @@ use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command as Process, ExitStatus, Stdio};
 
-use crate::ast::{List, Pipeline, RedirectKind};
+use crate::ast::{ChainOp, List, Pipeline, RedirectKind};
 use crate::builtins::{is_builtin, run_builtin};
 use crate::error::ShellError;
-use crate::expand::Expanded;
+use crate::expand::{Expanded, expand_command};
 use crate::shell::Shell;
 
 // Where a command's stdout and stderr go, after the redirects are opened.
@@ -24,18 +24,54 @@ struct Redirections {
 }
 
 // Runs a whole line, stores and returns the final $?.
+//   a ; b    b always runs
+//   a && b   b runs only if a succeeded ($? == 0)
+//   a || b   b runs only if a failed ($? != 0)
+// A skipped pipeline keeps $?: in `false && x || echo y` the 1 from false reaches ||.
 pub fn run_list(list: &List, shell: &mut Shell) -> i32 {
-    todo!()
+    // $? is stored after every pipeline, so `false; echo $?` prints 1
+    shell.last_status = run_pipeline(&list.first, shell);
+    for (op, pipeline) in &list.rest {
+        if shell.exit_code.is_some() {
+            break; // `exit` stops the rest of the line too
+        }
+        let run = match op {
+            ChainOp::Seq => true,
+            ChainOp::And => shell.last_status == 0,
+            ChainOp::Or => shell.last_status != 0,
+        };
+        if run {
+            shell.last_status = run_pipeline(pipeline, shell);
+        }
+    }
+    shell.last_status
 }
 
 // One pipeline -> its exit status (the status of the last command).
+// Errors are printed here, so one failed command does not stop `a; b`.
 fn run_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> i32 {
-    todo!()
+    let result = match pipeline.commands.as_slice() {
+        // Expanded just before running: in `cd src; ls *.rs` the * sees the new folder
+        [cmd] => expand_command(cmd, shell).and_then(|cmd| run_single(&cmd, shell)),
+        _ => Err(ShellError::Usage(String::from(
+            "pipes are not supported yet",
+        ))),
+    };
+    match result {
+        Ok(status) => status,
+        Err(e) => report(&e, &mut io::stderr()),
+    }
 }
 
 // No pipes: a builtin, a bare `NAME=value`, or an external program.
-// Stage 2: no redirects or assignments yet, only builtin or program.
+// Redirects come in stage 3, saving bare assignments in stage 6.
 pub fn run_single(cmd: &Expanded, shell: &mut Shell) -> Result<i32, ShellError> {
+    if !cmd.redirects.is_empty() {
+        // Better an error than running the command with its output in the wrong place
+        return Err(ShellError::Usage(String::from(
+            "redirects are not supported yet",
+        )));
+    }
     let Some(name) = cmd.argv.first() else {
         return Ok(shell.last_status); // Only `NAME=value`, no command (stage 6)
     };

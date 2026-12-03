@@ -9,7 +9,7 @@ use std::env;
 use std::fs;
 use std::io;
 
-use crate::ast::{Command, RedirectKind, Word};
+use crate::ast::{Command, RedirectKind, Word, WordPart};
 use crate::error::ShellError;
 use crate::shell::Shell;
 
@@ -21,9 +21,34 @@ pub struct Expanded {
     pub redirects: Vec<(RedirectKind, String)>,
 }
 
-// Expands a whole command.
+// Expands a whole command. Aliases come in stage 4.
 pub fn expand_command(cmd: &Command, shell: &Shell) -> Result<Expanded, ShellError> {
-    todo!()
+    let mut argv = Vec::new();
+    for word in &cmd.words {
+        argv.extend(expand_word(word, shell)?); // One word can become many (*.rs) or none
+    }
+
+    // A value is one string even if it has spaces or a * (like bash: X=*.rs keeps the *)
+    let mut assignments = Vec::new();
+    for (name, value) in &cmd.assignments {
+        assignments.push((name.clone(), expand_parts(value, shell)));
+    }
+
+    // A file name must be exactly one word: `> *.rs` matching two files is an error
+    let mut redirects = Vec::new();
+    for redirect in &cmd.redirects {
+        let target = match expand_word(&redirect.target, shell)?.as_slice() {
+            [one] => one.clone(),
+            _ => return Err(ShellError::Usage(String::from("ambiguous redirect"))),
+        };
+        redirects.push((redirect.kind, target));
+    }
+
+    Ok(Expanded {
+        assignments,
+        argv,
+        redirects,
+    })
 }
 
 // Replaces the first word if it is an alias, again and again.
@@ -32,9 +57,32 @@ pub fn expand_aliases(cmd: &Command, shell: &Shell) -> Result<Command, ShellErro
     todo!()
 }
 
-// One word -> one or more strings (a glob can match many files).
+// One word -> zero or more strings (a glob can match many files).
+//   only unquoted text      ~ . * like stage 2:     *.rs     -> a.rs b.rs
+//   anything quoted or $    parts glued, no glob:   "*".rs   -> *.rs
+//   unquoted $X that is empty -> no argument at all, "$X" -> one empty argument
 pub fn expand_word(word: &Word, shell: &Shell) -> Result<Vec<String>, ShellError> {
-    todo!()
+    if let [WordPart::Plain(text)] = word.parts.as_slice() {
+        return expand_plain(text, shell);
+    }
+    let text = expand_parts(word, shell);
+    let quoted = word.parts.iter().any(|p| matches!(p, WordPart::Quoted(_)));
+    if text.is_empty() && !quoted {
+        return Ok(Vec::new());
+    }
+    Ok(vec![text])
+}
+
+// Glues the parts of a word into one string, with $VARs replaced by their values.
+fn expand_parts(word: &Word, shell: &Shell) -> String {
+    let mut text = String::new();
+    for part in &word.parts {
+        match part {
+            WordPart::Plain(s) | WordPart::Quoted(s) => text.push_str(s),
+            WordPart::Var(name) => text.push_str(&lookup_var(name, shell)),
+        }
+    }
+    text
 }
 
 // Stage 2: one unquoted word -> ~ and . expanded, then globbed if it has * or ?.
@@ -75,7 +123,10 @@ fn expand_dot(text: &str) -> String {
 
 // $NAME value, "" if unset. $? -> last status.
 fn lookup_var(name: &str, shell: &Shell) -> String {
-    todo!()
+    if name == "?" {
+        return shell.last_status.to_string();
+    }
+    shell.get_var(name).unwrap_or_default() // Unset -> "", like bash
 }
 
 // Files matching the pattern, sorted. No match -> the pattern itself, like bash.

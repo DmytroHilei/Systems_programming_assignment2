@@ -15,7 +15,7 @@ uses `libc` for one thing only, catching Ctrl-C (see below). The teacher said in
 | 3 | History, completion, syntax highlighting, stdout and stderr to a file | `rustyline` | Not started |
 | 4 | Chaining commands, `alias`, `pwd` | `rustyline` | Not started |
 | 5 | 10 integration tests that run the compiled binary | `rustyline`, any for tests | Not started |
-| 6 | Variables, proper parsing | `rustyline`, `pest` | Not started |
+| 6 | Variables, proper parsing | `rustyline`, `pest` | Parser done, variables partly |
 | 7 | Background processes | `rustyline`, `pest` | Not started |
 
 ## Main commands
@@ -26,7 +26,7 @@ uses `libc` for one thing only, catching Ctrl-C (see below). The teacher said in
 |---|---|
 | `cargo build` | Builds `target/debug/rshell` |
 | `cargo run` | Builds and starts the shell |
-| `cargo test` | Runs the tests in `tests/` |
+| `cargo test` | Runs the parser tests in `tests/parser_tests.rs` |
 | `cargo fmt` | Formats the code (100 columns, see `rustfmt.toml`) |
 | `cargo clippy` | Runs the linter |
 | `cargo clean` | Removes the build output |
@@ -46,9 +46,9 @@ ast.rs  builtins.rs  error.rs  exec.rs  expand.rs  helper.rs  lib.rs  main.rs  p
 ~ $ exit
 ```
 
-The shell runs until `exit` or Ctrl-D (end of input). Each line is split on spaces and tabs, and
-every word is expanded (`~`, `.`, `*`, see below). The first word picks the command and the rest
-are its arguments. Empty lines are ignored.
+The shell runs until `exit` or Ctrl-D (end of input). Each line is parsed with a `pest` grammar
+(see Parsing below), then every word is expanded (`~`, `.`, `*`, `$VAR`). The first word picks the
+command and the rest are its arguments. Empty lines are ignored.
 
 ## What is handled
 
@@ -93,6 +93,40 @@ the OS's.
 
 <!-- ![external commands](docs/screenshots/06-external.png) -->
 
+### Parsing
+
+A line is read by a grammar (`src/shell.pest`) instead of being cut at spaces. The grammar turns
+the text into a tree (`src/ast.rs`): a list of pipelines joined by `;`, `&&`, `||`, each pipeline
+a list of commands joined by `|`, each command a list of words and redirects.
+
+| Input | What happens |
+|---|---|
+| `echo 'a   b'` | Single quotes keep everything as it is, spaces and `$` included: one argument `a   b` |
+| `echo "hi $USER"` | Double quotes keep spaces but replace `$VAR`: one argument `hi dmytro` |
+| `echo a"b"'c'` | Parts with no space between them are one argument: `abc` |
+| `echo ""` | An empty argument (bash does the same) |
+| `a ; b` | Runs `a`, then `b` |
+| `a && b` | Runs `b` only if `a` succeeded (`$?` = 0) |
+| `a \|\| b` | Runs `b` only if `a` failed (`$?` not 0) |
+| `false && x \|\| echo y` | `x` is skipped and keeps the 1 from `false`, so `echo y` runs |
+| `exit 3; echo x` | `exit` also stops the rest of the line |
+
+`$?` is updated after every command, so `false; echo $?` prints 1. Words are expanded just before
+their command runs, so in `cd src; echo *.rs` the `*` sees the files in `src`.
+
+The grammar also reads pipes (`|`), redirects (`>`, `>>`, `2>`, `2>>`, `&>`) and assignments
+(`X=1 cmd`), but running pipes and redirects comes in stages 3 and 4. Until then the shell says so
+instead of running the command with its output in the wrong place.
+
+How the grammar works:
+
+- Rules are tried in order and the first one that fits wins (PEG). So `"||"` is tried before `"|"`,
+  and `"2>"` before a word, otherwise `2> err.txt` would be the argument `2`.
+- `X=1` is an assignment only with no spaces around `=`. `X = 1` is three words, like in bash.
+- A `$` with no name after it (`echo $`, `5$`) stays as text.
+
+<!-- ![parsing](docs/screenshots/09-parsing.png) -->
+
 ### Ctrl-C
 
 Ctrl-C stops the running program but not the shell:
@@ -116,7 +150,8 @@ with `rustyline` in stage 3.
 
 ### Expansion
 
-Every word goes through these steps before the command runs, in this order.
+Every word goes through these steps before the command runs, in this order. `~`, `.` and `*` work
+only in words with no quotes or `$` in them.
 
 | Word | Becomes | Rule |
 |---|---|---|
@@ -128,6 +163,10 @@ Every word goes through these steps before the command runs, in this order.
 | `src/*.rs` | `src/lib.rs src/main.rs` | The wildcard can follow a folder |
 | `.*.rs` | `.hid.rs` | Hidden files match only if the pattern starts with `.` |
 | `*.zzz` | `*.zzz` | No match: the word stays as it is, like in bash |
+| `$HOME`, `${HOME}` | `/home/user` | The variable's value. Unset gives nothing |
+| `$?` | `0` | Exit status of the last command |
+| `"*.rs"`, `'~'` | `*.rs`, `~` | Quoted text is never expanded |
+| `$NOPE` / `"$NOPE"` | no argument / one empty argument | Like bash |
 
 Matches are sorted by name. A folder that does not exist counts as no match, but a folder that
 cannot be read gives an error instead of silently matching nothing:
@@ -150,6 +189,10 @@ Errors go to stderr with an `rshell:` prefix, and the shell keeps running after 
 | `exit 1 2` | `rshell: exit: too many arguments` |
 | `./noexec.sh` | `rshell: /folder/noexec.sh: permission denied` |
 | `echo locked/*` | `rshell: locked/*: Permission denied (os error 13)` |
+| `echo 'abc` | `rshell: syntax error: missing closing '` |
+| `ls \|` | `rshell: syntax error: unexpected end of line` |
+| `a ; ; b` | `rshell: syntax error: unexpected ';'` |
+| `echo > *.rs` | `rshell: ambiguous redirect` (the name matches more than one file) |
 
 `ls` with several paths reports a bad one and still lists the others.
 
@@ -163,7 +206,7 @@ Every command sets an exit status, and the codes are the same as in bash.
 |---|---|
 | 0 | Success |
 | 1 | Runtime error, such as a folder that does not exist |
-| 2 | Wrong use of a builtin, such as `cd a b` |
+| 2 | Wrong use of a builtin, such as `cd a b`, or a syntax error |
 | 126 | The file exists but cannot be run (no execute permission, or a folder) |
 | 127 | Command not found |
 | 128 + N | The program was killed by signal N, such as 143 for SIGTERM (15) |
@@ -188,10 +231,7 @@ loop. That way the tests in `tests/` can use the modules directly.
 - `on_sigint`: the empty SIGINT handler.
 - `install_sigint_handler`: registers it with `sigaction`. `SA_RESTART` makes a read or wait that
   Ctrl-C interrupted continue instead of failing.
-- `run_line`: splits one line into words, runs them and stores the result in `$?`. Prints the
-  error if there is one.
-- `run_words`: expands every word and runs the command. This is the stage 2 path, and the parser
-  replaces it in stage 6.
+- `run_line`: parses one line and runs it. A syntax error is printed and sets `$?` to 2.
 - `prompt`: builds the prompt text from the current folder, with `$HOME` shown as `~`.
 
 ### `src/shell.rs`: shell state
@@ -225,7 +265,27 @@ The variable and alias functions are ready, but nothing uses them until stages 4
 Builtins write to the `out` and `err` they are given, not straight to the terminal, so redirects and
 pipes can work with them later.
 
+### `src/shell.pest` and `src/parser.rs`: parsing
+
+- `shell.pest`: the grammar, one rule per piece of the tree (`list`, `pipeline`, `command`,
+  `assignment`, `redirect`, `word` and the parts of a word).
+- `parse`: runs the grammar on a line and builds the tree. Gives nothing for a blank line.
+- `syntax_error`: turns pest's error into a short message with the character where parsing stopped.
+- `unclosed_quote`: finds a quote that was opened but not closed, for a clearer message.
+- `build_list`, `build_chain_op`, `build_pipeline`, `build_command`, `build_assignment`,
+  `build_word`, `build_variable`, `build_redirect`, `build_redirect_kind`: one function per grammar
+  rule. Each takes what pest matched and returns the `ast.rs` type. `build_word` also cuts off the
+  quotes.
+
+The parser only builds the tree: nothing is expanded or run there.
+
 ### `src/expand.rs`: expansion
+
+- `expand_command`: expands all words, assignment values and redirect targets of one command.
+- `expand_word`: a word with only unquoted text goes to `expand_plain`. Any other word is glued
+  together from its parts, with no globbing.
+- `expand_parts`: glues the parts of a word, putting in the values of `$VAR`s.
+- `lookup_var`: the value of one variable, or `$?`.
 
 - `expand_plain`: expands one word: `~`, then `.`, then the glob if the word has `*` or `?`.
 - `expand_tilde`: replaces `~` at the start with `$HOME`.
@@ -238,6 +298,8 @@ pipes can work with them later.
 
 ### `src/exec.rs`: running commands
 
+- `run_list`: runs the pipelines of a line, using `$?` to decide on `&&` and `||`.
+- `run_pipeline`: expands and runs one pipeline. Only a single command for now.
 - `run_single`: runs one command, as a builtin if it is one, otherwise as a program.
 - `run_external`: starts a program and waits for it.
 - `spawn`: builds the `std::process::Command` with the arguments, environment and input/output.
@@ -248,14 +310,18 @@ pipes can work with them later.
 
 ### Not written yet
 
-`src/ast.rs`, `src/parser.rs`, `src/shell.pest`, `src/helper.rs`, the rest of `src/exec.rs` and
-`src/expand.rs` hold only the planned types and function signatures for stages 3 to 7.
+`src/helper.rs`, aliases in `src/expand.rs`, pipes and redirects in `src/exec.rs`, and `alias`,
+`unalias` and `export` in `src/builtins.rs` hold only the planned function signatures.
 
 ## Known limits
 
 - Ctrl-C at the prompt does not print a new prompt (the old one stays on the `^C` line).
-- Lines are split on whitespace only, so quotes do not work yet (`sh -c "exit 7"` breaks). Stage 6
-  replaces this with a `pest` parser.
+- Pipes and redirects are parsed but not run yet (stages 3 and 4).
+- `X=1` on its own does nothing yet: saving shell variables comes in stage 6. `X=1 cmd` already
+  passes `X` to `cmd`.
+- No backslash escapes (`echo a\ b`) and no `<` input redirect.
+- `~`, `.` and `*` are not expanded in words that also have quotes or `$`: `~/"my dir"` stays as it
+  is.
 - Wildcards work only in the last part of a path: `src/*.rs` works, `*/main.rs` does not.
 - `~user` (another user's home folder) is not expanded.
 - File names that are not valid UTF-8 are skipped by the glob, because arguments are stored as

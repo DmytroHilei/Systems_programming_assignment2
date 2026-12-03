@@ -13,13 +13,20 @@ Crate `rshell` (edition 2024, Rust 1.94; `pest`/`pest_derive` 2.9, `rustyline` 1
 - `ShellError` enum + `exec::report` (message on stderr, unknown command → 127).
 - README with stage table, commands, error table.
 
-**Done (deadline 2, 2026-12-03, uncommitted at time of writing):**
+**Done (deadline 2, 2026-12-03, commit 0b29ee5):**
 - `exec::run_single` (builtin or program), `run_external`, `spawn` (`Command` + `.envs(exported_vars)` + assignments), `spawn_error` (NotFound → 127, PermissionDenied → 126), `status_code` (signal → 128+N).
 - `expand::expand_plain` = `~` → `.` → glob if `*`/`?`; own recursive `matches`; glob only in the last path part, hidden only if the pattern starts with `.`, no match → literal, unreadable folder → error.
 - SIGINT: empty handler via `libc::sigaction` with `SA_RESTART` in `main.rs` (not SIG_IGN, which children would inherit). Tested in a pty: Ctrl-C kills `sleep 5`, shell survives. `libc = "0.2"` added for this only.
-- `main::run_words` builds an `Expanded` from whitespace-split words and calls `run_single` (temporary until the parser).
 
-**Still `todo!()`:** `alias`/`unalias`/`export` builtins, `expand_command`/`expand_aliases`/`expand_word`/`lookup_var`, `run_list`/`run_pipeline`/`run_piped`/redirects in `exec.rs`, `parser.rs`, `helper.rs`, and `history_path()` in `main.rs`. `run_line` still splits on whitespace, so quotes don't work.
+**Done (parser, 2026-12-03, uncommitted at time of writing):**
+- `shell.pest`: `line`/`list`/`chain_op`/`pipeline`/`command`/`assignment` (`$`)/`redirect`/`word` (`$`) with `single_quoted`, `double_quoted`, `variable` (`$NAME`, `${NAME}`, `$?`), `plain`. Own grammar, written from the lessons in Practice 14 (ordered choice, `$` on assignment), not copied from the Notion page.
+- `parser.rs`: `parse` + one `build_*` per rule; `syntax_error` (char where parsing stopped) + `unclosed_quote` ("missing closing '").
+- `expand_command`/`expand_word`/`expand_parts`/`lookup_var`: unquoted-only words go through `expand_plain`, other words are glued, no glob; unquoted empty `$X` → no argument, `""` → empty argument; redirect target must be one word ("ambiguous redirect").
+- `exec::run_list` (`;` `&&` `||`, `$?` after every pipeline, `exit` stops the line), `run_pipeline` (single command only; pipes → "not supported yet"); `run_single` refuses redirects for now.
+- `main::run_line` = `parse` → `run_list`; syntax error → status 2. `run_words` removed.
+- `tests/parser_tests.rs`: 11 passing tests.
+
+**Still `todo!()`:** `alias`/`unalias`/`export` builtins, `expand_aliases`, `run_piped`/`open_redirects`/`open_file` in `exec.rs`, `helper.rs`, and `history_path()` in `main.rs`. Bare `X=1` is parsed but not stored yet (stage 6).
 
 **Known gaps against Tavo's points:**
 - `HISTORY_FILE` is planned in `$HOME`; Tavo wants XDG (`$XDG_STATE_HOME`, default `~/.local/state`).

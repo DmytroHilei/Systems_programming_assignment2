@@ -1,21 +1,51 @@
 // SPDX-License-Identifier: MIT
 
 // Grammar of one input line. parser.rs turns the matched rules into ast.rs types.
-// Only a placeholder for now: words split by spaces (enough for stages 1-2).
-// Rules to add step by step, roughly one per ast.rs type:
-//   list         pipeline (chain_op pipeline)*
-//   chain_op     ";" | "&&" | "||"
-//   pipeline     command ("|" command)*
-//   command      assignment* (word | redirect)+
-//   assignment   NAME "=" word
-//   redirect     redirect_op word
-//   redirect_op  ">>" | ">" | "2>>" | "2>" | "&>"
-//   word         (single_quoted | double_quoted | variable | plain)+, no spaces inside
-//   variable     "$" NAME | "${" NAME "}" | "$?"
+// PEG rules: `|` tries the choices in order and takes the first that fits, so a longer
+// operator must come before its prefix ("&&" before "&", "2>>" before "2>").
+// Rule kinds:
+//   {  }  normal: spaces between the parts are skipped (WHITESPACE below)
+//   ${ }  compound-atomic: no spaces skipped inside, inner rules still give pairs
+//   @{ }  atomic: no spaces skipped, one pair for the whole match
+//   _{ }  silent: matches, but gives no pair of its own
 
-line = { SOI ~ word* ~ EOI }
+// The whole line: nothing (blank line) or a list, and nothing left over
+line = { SOI ~ list? ~ EOI }
 
-word = @{ (!WHITESPACE ~ ANY)+ }
+// a && b || c ; d   (a ";" at the very end is allowed, like in bash)
+list     = { pipeline ~ (chain_op ~ pipeline)* ~ ";"? }
+chain_op = { "&&" | "||" | ";" }
 
-// Spaces between tokens are skipped automatically
-WHITESPACE = _{ " " | "\t" }
+// a | b | c   ("|" not followed by another "|", which would be "||")
+pipeline = { command ~ ("|" ~ !"|" ~ command)* }
+
+// [NAME=value...] word-or-redirect..., or only assignments (`X=1`)
+// Redirect before word: "2>" must not be read as the word "2"
+command = { assignment* ~ (redirect | word)+ | assignment+ }
+
+// X=1 with no spaces: `X = 1` is three words. The value can be empty (`X=`)
+assignment = ${ name ~ "=" ~ word? }
+name       = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+
+redirect    = { redirect_op ~ word }
+redirect_op = { "2>>" | "2>" | "&>" | ">>" | ">" }
+
+// One argument: parts glued together with no space, e.g. "a b"'c'$X is one word
+word = ${ (single_quoted | double_quoted | variable | plain)+ }
+
+// '...': everything taken as is, no $ inside
+single_quoted = @{ "'" ~ (!"'" ~ ANY)* ~ "'" }
+// "...": text and $VARs
+double_quoted = ${ "\"" ~ (variable | double_text)* ~ "\"" }
+double_text   = @{ (!("\"" | variable) ~ ANY)+ }
+
+// $NAME, ${NAME}, $?. A "$" not followed by a name stays plain text
+variable = ${ "$" ~ ("{" ~ var_name ~ "}" | var_name) }
+var_name = @{ "?" | name }
+
+// Unquoted text: up to a space, quote, operator or $VAR
+plain   = @{ (!(special | variable) ~ ANY)+ }
+special = _{ WHITESPACE | "'" | "\"" | "|" | "&" | ";" | ">" | "<" }
+
+// Skipped between the parts of normal rules. "\n": read_line keeps the newline
+WHITESPACE = _{ " " | "\t" | "\n" | "\r" }
