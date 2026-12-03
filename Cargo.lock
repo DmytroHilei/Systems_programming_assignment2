@@ -218,6 +218,7 @@ dependencies = [
 name = "rshell"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "pest",
  "pest_derive",
  "rustyline",

@@ -7,10 +7,12 @@
 //! Builtins must run in the shell itself: `cd` or `export` in a child changes nothing.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command as Process, ExitStatus, Stdio};
 
 use crate::ast::{List, Pipeline, RedirectKind};
+use crate::builtins::{is_builtin, run_builtin};
 use crate::error::ShellError;
 use crate::expand::Expanded;
 use crate::shell::Shell;
@@ -32,8 +34,31 @@ fn run_pipeline(pipeline: &Pipeline, shell: &mut Shell) -> i32 {
 }
 
 // No pipes: a builtin, a bare `NAME=value`, or an external program.
-fn run_single(cmd: &Expanded, shell: &mut Shell) -> Result<i32, ShellError> {
-    todo!()
+// Stage 2: no redirects or assignments yet, only builtin or program.
+pub fn run_single(cmd: &Expanded, shell: &mut Shell) -> Result<i32, ShellError> {
+    let Some(name) = cmd.argv.first() else {
+        return Ok(shell.last_status); // Only `NAME=value`, no command (stage 6)
+    };
+    if is_builtin(name) {
+        Ok(run_builtin(
+            &cmd.argv,
+            shell,
+            &mut io::stdout(),
+            &mut io::stderr(),
+        ))
+    } else {
+        run_external(cmd, shell)
+    }
+}
+
+// Starts a program, waits for it to finish, returns its exit status.
+// The child shares the terminal: stdin, stdout and stderr are inherited.
+fn run_external(cmd: &Expanded, shell: &Shell) -> Result<i32, ShellError> {
+    let mut child = spawn(cmd, Stdio::inherit(), Stdio::inherit(), shell)?;
+    let status = child
+        .wait()
+        .map_err(|e| ShellError::Io(format!("{}: wait", cmd.argv[0]), e))?;
+    Ok(status_code(status))
 }
 
 // Several commands: each child's stdout becomes the next child's stdin.
@@ -43,8 +68,28 @@ fn run_piped(cmds: &[Expanded], shell: &mut Shell) -> Result<i32, ShellError> {
 }
 
 // Builds the std::process::Command and starts it. Not found -> CommandNotFound.
+// A name without '/' is searched in $PATH by Command itself.
 fn spawn(cmd: &Expanded, stdin: Stdio, stdout: Stdio, shell: &Shell) -> Result<Child, ShellError> {
-    todo!()
+    let Some((name, args)) = cmd.argv.split_first() else {
+        return Err(ShellError::Usage(String::from("empty command")));
+    };
+    Process::new(name)
+        .args(args) // Each argument as is: no splitting or globbing by the OS
+        .envs(shell.exported_vars()) // Exported shell variables (stage 6)
+        .envs(cmd.assignments.clone()) // `NAME=value cmd`: only for this command (stage 6)
+        .stdin(stdin)
+        .stdout(stdout)
+        .spawn()
+        .map_err(|e| spawn_error(name, e))
+}
+
+// Why a program did not start -> the error bash would give.
+fn spawn_error(name: &str, e: io::Error) -> ShellError {
+    match e.kind() {
+        io::ErrorKind::NotFound => ShellError::CommandNotFound(name.to_string()), // 127
+        io::ErrorKind::PermissionDenied => ShellError::NotExecutable(name.to_string()), // 126
+        _ => ShellError::Io(name.to_string(), e),
+    }
 }
 
 // Opens the files for > >> 2> 2>> &>. The last redirect of each stream wins.
@@ -59,7 +104,11 @@ fn open_file(path: &str, append: bool) -> Result<File, ShellError> {
 
 // ExitStatus -> number for $?. Killed by signal N -> 128 + N, like bash.
 fn status_code(status: ExitStatus) -> i32 {
-    todo!()
+    match status.code() {
+        Some(code) => code, // Normal exit
+        // No code means a signal ended it (ExitStatusExt::signal is Unix only)
+        None => 128 + status.signal().unwrap_or(0),
+    }
 }
 
 // Prints the error to stderr and returns its status.
