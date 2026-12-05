@@ -60,17 +60,35 @@ fn unclosed_quote(line: &str) -> Option<char> {
 }
 
 // list: pipelines with the operators between them.
+// `&` is not an operator in the AST: it marks the pipeline before it as background, and
+// the next pipeline then runs like after `;`.
 fn build_list(pair: Pair<Rule>) -> List {
-    let mut inner = pair.into_inner();
-    let first = build_pipeline(inner.next().expect("list starts with a pipeline"));
-
-    // The rest comes in twos: operator, pipeline
-    let mut rest = Vec::new();
-    while let Some(op) = inner.next() {
-        let pipeline = inner.next().expect("an operator is followed by a pipeline");
-        rest.push((build_chain_op(op), build_pipeline(pipeline)));
+    let mut pipelines: Vec<Pipeline> = Vec::new();
+    let mut ops: Vec<ChainOp> = Vec::new();
+    for child in pair.into_inner() {
+        match child.as_rule() {
+            Rule::pipeline => pipelines.push(build_pipeline(child)),
+            Rule::chain_op | Rule::list_end => {
+                if child.as_str() == "&"
+                    && let Some(last) = pipelines.last_mut()
+                {
+                    last.background = true;
+                }
+                if child.as_rule() == Rule::chain_op {
+                    ops.push(build_chain_op(child));
+                }
+            }
+            rule => unreachable!("list cannot contain {rule:?}"),
+        }
     }
-    List { first, rest }
+    // ops[i] stands between pipelines[i] and pipelines[i + 1]: pair each op with the
+    // pipeline after it
+    let mut pipelines = pipelines.into_iter();
+    let first = pipelines.next().expect("list starts with a pipeline");
+    List {
+        first,
+        rest: ops.into_iter().zip(pipelines).collect(),
+    }
 }
 
 // "&&" -> ChainOp::And, ...
@@ -78,7 +96,7 @@ fn build_chain_op(pair: Pair<Rule>) -> ChainOp {
     match pair.as_str() {
         "&&" => ChainOp::And,
         "||" => ChainOp::Or,
-        ";" => ChainOp::Seq,
+        ";" | "&" => ChainOp::Seq, // After `a &` the next one runs at once
         other => unreachable!("chain_op cannot match {other:?}"),
     }
 }
@@ -87,6 +105,7 @@ fn build_chain_op(pair: Pair<Rule>) -> ChainOp {
 fn build_pipeline(pair: Pair<Rule>) -> Pipeline {
     Pipeline {
         commands: pair.into_inner().map(build_command).collect(),
+        background: false, // Set by build_list if a `&` follows
     }
 }
 

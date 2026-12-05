@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Tests for the public interfaces: parse and the expansion helpers.
+//! Tests for the parser's public interface: parse(line) -> AST.
 //! Made-up input, so the expected result is always known.
 //! Run with `cargo test`.
 
@@ -32,13 +32,13 @@ fn single(line: &str) -> Command {
 fn empty_line() {
     assert!(parse("").unwrap().is_none());
     assert!(parse("   ").unwrap().is_none());
-    assert!(parse("\n").unwrap().is_none());
+    assert!(parse("\t").unwrap().is_none());
 }
 
-// Words are split on spaces and tabs; the newline from read_line is ignored.
+// Words are split on spaces and tabs.
 #[test]
 fn simple_words() {
-    let cmd = single("ls  -la\tsrc\n");
+    let cmd = single("ls  -la\tsrc");
     assert_eq!(cmd.words, vec![plain("ls"), plain("-la"), plain("src")]);
 }
 
@@ -68,7 +68,7 @@ fn quotes() {
 // Parts with no space between them are one word.
 #[test]
 fn glued_parts() {
-    let cmd = single(r#"echo a"b"'c'$D${E}$?"#);
+    let cmd = single(r#"echo a"b"'c'$D${E}$?$!"#);
     assert_eq!(
         cmd.words[1].parts,
         vec![
@@ -78,6 +78,7 @@ fn glued_parts() {
             WordPart::Var("D".into()),
             WordPart::Var("E".into()),
             WordPart::Var("?".into()),
+            WordPart::Var("!".into()),
         ]
     );
 }
@@ -95,6 +96,17 @@ fn chaining() {
     let ops: Vec<ChainOp> = list.rest.iter().map(|(op, _)| *op).collect();
     assert_eq!(ops, vec![ChainOp::And, ChainOp::Or, ChainOp::Seq]);
     assert_eq!(list.rest[2].1.commands[0].words, vec![plain("d")]);
+}
+
+// `&` marks the pipeline before it as background; "&&" is still one operator.
+#[test]
+fn background() {
+    let list = parse_ok("sleep 1 & echo a && echo b &");
+    assert!(list.first.background);
+    assert_eq!(list.rest[0].0, ChainOp::Seq);
+    assert!(!list.rest[0].1.background); // echo a
+    assert_eq!(list.rest[1].0, ChainOp::And);
+    assert!(list.rest[1].1.background); // echo b &
 }
 
 // Pipes, with and without spaces around them.

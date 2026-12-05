@@ -2,13 +2,13 @@
 
 //! What one input line looks like after parsing.
 //!
-//!   ls -l > out.txt && echo "hi $USER" | wc -c ; cd ~
+//!   ls -l > out.txt && echo "hi $USER" | wc -c ; sleep 5 &
 //!   List
 //!    ├─ Pipeline [ls -l > out.txt]
 //!    ├─ && Pipeline [echo "hi $USER", wc -c]
-//!    └─ ;  Pipeline [cd ~]
+//!    └─ ;  Pipeline [sleep 5], background
 
-// A line: pipelines joined by ; && ||, run left to right.
+// A line: pipelines joined by ; && || &, run left to right.
 #[derive(Debug, Clone, PartialEq)]
 pub struct List {
     pub first: Pipeline,
@@ -17,7 +17,7 @@ pub struct List {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ChainOp {
-    Seq, // ;   always run the next one
+    Seq, // ; or &   always run the next one (& also marks the one before as background)
     And, // &&  run the next one if $? == 0
     Or,  // ||  run the next one if $? != 0
 }
@@ -26,6 +26,7 @@ pub enum ChainOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pipeline {
     pub commands: Vec<Command>,
+    pub background: bool, // Ended with `&`: start it and do not wait
 }
 
 // One simple command, e.g. `NAME=x ls -l 2> err.txt`.

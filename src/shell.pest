@@ -12,9 +12,11 @@
 // The whole line: nothing (blank line) or a list, and nothing left over
 line = { SOI ~ list? ~ EOI }
 
-// a && b || c ; d   (a ";" at the very end is allowed, like in bash)
-list     = { pipeline ~ (chain_op ~ pipeline)* ~ ";"? }
-chain_op = { "&&" | "||" | ";" }
+// a && b || c ; d & e   (";" or "&" at the very end is allowed, like in bash)
+// "&&" before "&": ordered choice. `&` after a pipeline = run it in the background
+list     = { pipeline ~ (chain_op ~ pipeline)* ~ list_end? }
+chain_op = { "&&" | "||" | ";" | "&" }
+list_end = { ";" | "&" }
 
 // a | b | c   ("|" not followed by another "|", which would be "||")
 pipeline = { command ~ ("|" ~ !"|" ~ command)* }
@@ -39,13 +41,17 @@ single_quoted = @{ "'" ~ (!"'" ~ ANY)* ~ "'" }
 double_quoted = ${ "\"" ~ (variable | double_text)* ~ "\"" }
 double_text   = @{ (!("\"" | variable) ~ ANY)+ }
 
-// $NAME, ${NAME}, $?. A "$" not followed by a name stays plain text
+// $NAME, ${NAME}, $? (last status), $! (last background job). A "$" not followed by a
+// name stays plain text
 variable = ${ "$" ~ ("{" ~ var_name ~ "}" | var_name) }
-var_name = @{ "?" | name }
+var_name = @{ "?" | "!" | name }
 
-// Unquoted text: up to a space, quote, operator or $VAR
+// Unquoted text: up to a space, quote, operator or $VAR.
+// `<` (input redirect) is not supported, but it still ends a word, so `a<b` is a syntax
+// error instead of one strange word
 plain   = @{ (!(special | variable) ~ ANY)+ }
-special = _{ WHITESPACE | "'" | "\"" | "|" | "&" | ";" | ">" | "<" }
+special = _{ WHITESPACE | "\n" | "'" | "\"" | "|" | "&" | ";" | ">" | "<" }
 
-// Skipped between the parts of normal rules. "\n": read_line keeps the newline
-WHITESPACE = _{ " " | "\t" | "\n" | "\r" }
+// Skipped between the parts of normal rules. No newline: main gives the parser one line
+// at a time, so a newline inside a line would be a mistake, not a space
+WHITESPACE = _{ " " | "\t" }

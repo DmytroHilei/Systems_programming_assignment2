@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 //! AST words -> final strings for exec.
-//! Order per command: aliases (first word) -> $VAR -> ~ and . -> * globbing.
-//! Quoted parts are never globbed; single-quoted parts never expand $VAR (the parser
-//! already stored them as Quoted).
+//! Per command: aliases on the first word, then every word on its own:
+//!   only unquoted text (ls, *.rs, ~/x)   ~ and . at the start, then * ? globbing
+//!   anything else ("a b", $X, a"b")      parts glued together, $X replaced, no globbing
+//! Single-quoted text never has $X replaced: the parser already stored '$X' as Quoted.
 
 use std::env;
 use std::fs;
@@ -11,6 +12,7 @@ use std::io;
 
 use crate::ast::{Command, RedirectKind, Word, WordPart};
 use crate::error::ShellError;
+use crate::parser::parse;
 use crate::shell::Shell;
 
 // A command ready to run: only plain strings left.
@@ -21,8 +23,9 @@ pub struct Expanded {
     pub redirects: Vec<(RedirectKind, String)>,
 }
 
-// Expands a whole command. Aliases come in stage 4.
+// Expands a whole command: aliases first, then every word.
 pub fn expand_command(cmd: &Command, shell: &Shell) -> Result<Expanded, ShellError> {
+    let cmd = expand_aliases(cmd, shell)?;
     let mut argv = Vec::new();
     for word in &cmd.words {
         argv.extend(expand_word(word, shell)?); // One word can become many (*.rs) or none
@@ -39,7 +42,7 @@ pub fn expand_command(cmd: &Command, shell: &Shell) -> Result<Expanded, ShellErr
     for redirect in &cmd.redirects {
         let target = match expand_word(&redirect.target, shell)?.as_slice() {
             [one] => one.clone(),
-            _ => return Err(ShellError::Usage(String::from("ambiguous redirect"))),
+            _ => return Err(ShellError::Failure(String::from("ambiguous redirect"))),
         };
         redirects.push((redirect.kind, target));
     }
@@ -51,17 +54,63 @@ pub fn expand_command(cmd: &Command, shell: &Shell) -> Result<Expanded, ShellErr
     })
 }
 
-// Replaces the first word if it is an alias, again and again.
-// Remembers the names already used, so `alias ls='ls -a'` does not loop forever.
-pub fn expand_aliases(cmd: &Command, shell: &Shell) -> Result<Command, ShellError> {
-    todo!()
+// Replaces the first word if it is an alias, again and again (`alias l=ll`, `alias
+// ll='ls -l'`). Only the first word, like bash, and only if it has no quotes: `'ls'`
+// skips the alias. Remembers the names already used, so `alias ls='ls -a'` stops after
+// one step and runs the real ls, and `alias a=b`, `alias b=a` cannot loop forever.
+fn expand_aliases(cmd: &Command, shell: &Shell) -> Result<Command, ShellError> {
+    let mut cmd = cmd.clone();
+    let mut used: Vec<String> = Vec::new();
+    while let Some(name) = first_plain_word(&cmd) {
+        if used.contains(&name) {
+            break;
+        }
+        let Some(value) = shell.get_alias(&name) else {
+            break;
+        };
+        let alias_cmd = parse_alias(&name, value)?;
+        // splice: replace the first word with the alias's words, keep the rest
+        cmd.words.splice(0..1, alias_cmd.words);
+        cmd.redirects.extend(alias_cmd.redirects); // alias quiet='cmd 2> /dev/null'
+        // Assignments in the alias text (`alias x='A=1 cmd'`) are dropped: not supported
+        used.push(name);
+    }
+    Ok(cmd)
+}
+
+// The first word, if it is exactly one unquoted part (`ls`, not `'ls'` or `$X`).
+// Returns an owned String: the caller changes cmd.words afterwards.
+fn first_plain_word(cmd: &Command) -> Option<String> {
+    match cmd.words.first()?.parts.as_slice() {
+        [WordPart::Plain(name)] => Some(name.clone()),
+        _ => None,
+    }
+}
+
+// Parses an alias value with the same grammar as a typed line. Only one simple command
+// is supported: `alias x='a | b'` would need the alias text spliced into the line.
+fn parse_alias(name: &str, value: &str) -> Result<Command, ShellError> {
+    let Some(list) = parse(value)? else {
+        // alias x='': the command just disappears
+        return Ok(Command {
+            assignments: Vec::new(),
+            words: Vec::new(),
+            redirects: Vec::new(),
+        });
+    };
+    match list.first.commands.as_slice() {
+        [cmd] if list.rest.is_empty() && !list.first.background => Ok(cmd.clone()),
+        _ => Err(ShellError::Failure(format!(
+            "{name}: aliases with | ; && || & are not supported"
+        ))),
+    }
 }
 
 // One word -> zero or more strings (a glob can match many files).
 //   only unquoted text      ~ . * like stage 2:     *.rs     -> a.rs b.rs
 //   anything quoted or $    parts glued, no glob:   "*".rs   -> *.rs
 //   unquoted $X that is empty -> no argument at all, "$X" -> one empty argument
-pub fn expand_word(word: &Word, shell: &Shell) -> Result<Vec<String>, ShellError> {
+fn expand_word(word: &Word, shell: &Shell) -> Result<Vec<String>, ShellError> {
     if let [WordPart::Plain(text)] = word.parts.as_slice() {
         return expand_plain(text, shell);
     }
@@ -85,9 +134,9 @@ fn expand_parts(word: &Word, shell: &Shell) -> String {
     text
 }
 
-// Stage 2: one unquoted word -> ~ and . expanded, then globbed if it has * or ?.
-// Later expand_word calls this for the Plain parts of a word.
-pub fn expand_plain(text: &str, shell: &Shell) -> Result<Vec<String>, ShellError> {
+// One word of only unquoted text -> ~ and . expanded, then globbed if it has * or ?.
+// Only words with no quotes and no $ get here (see expand_word).
+fn expand_plain(text: &str, shell: &Shell) -> Result<Vec<String>, ShellError> {
     let text = expand_dot(&expand_tilde(text, shell));
     if text.contains(['*', '?']) {
         glob(&text)
@@ -123,8 +172,16 @@ fn expand_dot(text: &str) -> String {
 
 // $NAME value, "" if unset. $? -> last status.
 fn lookup_var(name: &str, shell: &Shell) -> String {
-    if name == "?" {
-        return shell.last_status.to_string();
+    match name {
+        "?" => return shell.last_status.to_string(),
+        // $!: newest background job's process ID, "" before the first one
+        "!" => {
+            return shell
+                .last_background_pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_default();
+        }
+        _ => {}
     }
     shell.get_var(name).unwrap_or_default() // Unset -> "", like bash
 }
@@ -132,7 +189,7 @@ fn lookup_var(name: &str, shell: &Shell) -> String {
 // Files matching the pattern, sorted. No match -> the pattern itself, like bash.
 // Hidden files only if the pattern starts with '.'.
 // Wildcards work in the last part only: "src/*.rs" yes, "*/main.rs" no.
-pub fn glob(pattern: &str) -> Result<Vec<String>, ShellError> {
+fn glob(pattern: &str) -> Result<Vec<String>, ShellError> {
     // "src/*.rs" -> folder "src/" (kept in front of every match) + file pattern "*.rs"
     let (dir_prefix, file_pattern) = match pattern.rfind('/') {
         Some(i) => (&pattern[..=i], &pattern[i + 1..]),
@@ -180,7 +237,7 @@ pub fn glob(pattern: &str) -> Result<Vec<String>, ShellError> {
 }
 
 // Does name match pattern? * = any run of characters, ? = one character.
-pub fn matches(pattern: &str, name: &str) -> bool {
+fn matches(pattern: &str, name: &str) -> bool {
     // Vec<char>, not bytes: one ? must match one letter, even a multi-byte one like 'ä'
     let pattern: Vec<char> = pattern.chars().collect();
     let name: Vec<char> = name.chars().collect();

@@ -18,8 +18,8 @@ pub enum ShellError {
     Usage(String),           // Builtin called wrongly, e.g. "cd: too many arguments"
     CommandNotFound(String), // Not a builtin and not in $PATH
     NotExecutable(String),   // Found, but no permission to run it
-    AliasLoop(String),       // Alias expands to itself
-    Io(String, io::Error),   // A failed system call + what we were doing ("cd: nope")
+    Failure(String),         // Any other error with status 1, e.g. "alias: x: not found"
+    Io(String, io::Error),   // A failed system call + what the shell was doing ("cd: nope")
 }
 
 impl ShellError {
@@ -30,12 +30,12 @@ impl ShellError {
             ShellError::Parse(_) | ShellError::Usage(_) => STATUS_USAGE,
             ShellError::CommandNotFound(_) => STATUS_NOT_FOUND,
             ShellError::NotExecutable(_) => STATUS_NOT_EXECUTABLE,
-            ShellError::AliasLoop(_) | ShellError::Io(_, _) => STATUS_FAILURE,
+            ShellError::Failure(_) | ShellError::Io(_, _) => STATUS_FAILURE,
         }
     }
 }
 
-// Message printed to stderr, without the "rshell: " prefix (the printer adds it).
+// Message printed to stderr, without the "rshell: " prefix (exec::report adds it).
 // Implementing Display also gives .to_string() and lets "{}" print a ShellError.
 impl fmt::Display for ShellError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -44,7 +44,7 @@ impl fmt::Display for ShellError {
             ShellError::Usage(msg) => write!(f, "{msg}"),
             ShellError::CommandNotFound(name) => write!(f, "{name}: command not found"),
             ShellError::NotExecutable(name) => write!(f, "{name}: permission denied"),
-            ShellError::AliasLoop(name) => write!(f, "{name}: alias expands to itself"),
+            ShellError::Failure(msg) => write!(f, "{msg}"),
             ShellError::Io(context, err) => write!(f, "{context}: {err}"),
         }
     }
