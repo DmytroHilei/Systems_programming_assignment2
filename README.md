@@ -18,9 +18,6 @@ that `libc` is fine for this.
 | 6 | Variables, proper parsing | `rustyline`, `pest` | Done |
 | 7 | Background processes | `rustyline`, `pest` | Done |
 
-How the code works, with the reasons behind each choice, is explained stage by stage in
-[docs/code-guide.md](docs/code-guide.md).
-
 ## Main commands
 
 ### Build and test
