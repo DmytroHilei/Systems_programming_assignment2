@@ -18,6 +18,58 @@ that `libc` is fine for this.
 | 6 | Variables, proper parsing | `rustyline`, `pest` | Done |
 | 7 | Background processes | `rustyline`, `pest` | Done |
 
+## Quick demo
+
+Start the shell from the repository folder (`cargo build --release && ./target/release/rshell`)
+and type each line. Several commands joined with `;` can be pasted as one line.
+
+| Stage | Type this | You should see |
+|---|---|---|
+| 1 | `pwd` | The repository folder |
+| 1 | `cd src; pwd` | `.../src`, and the prompt changes too |
+| 1 | `cd; pwd` | The home folder, prompt `~ $ ` |
+| 1 | `cd /no; echo $?` | `rshell: cd: /no: No such file or directory (os error 2)`, then `1` |
+| 1 | `ls`, `ls -a`, `ls -l src` | Names on one line; plus hidden files; type, size and name per line |
+| 1 | `ls src Cargo.toml` | `Cargo.toml` first, then `src:` and its files |
+| 1 | `ls \| cat` | One name per line (output is not a terminal) |
+| 2 | `echo ~ ~/x` | The home folder, and `x` inside it |
+| 2 | `echo . ./src` | Absolute paths of the current folder and `src` |
+| 2 | `echo src/*.rs` | The `.rs` files in `src`, sorted |
+| 2 | `echo *.zzz` | `*.zzz`: no match, the word stays |
+| 2 | `echo "src/*.rs" 'src/*.rs'` | `src/*.rs src/*.rs`: quotes stop expansion |
+| 2 | `nosuchcmd; echo $?` | `rshell: nosuchcmd: command not found`, then `127` |
+| 2 | `./README.md; echo $?` | `permission denied`, then `126` |
+| 2 | `sleep 10`, Ctrl-C, then `echo $?` | The prompt comes back, then `130` |
+| 3 | `gr` + Tab, then `cat sr` + Tab | Command names (`grep`, `groups`, ...), then `cat src/` |
+| 3 | Type `ls`, `nope`, `"x"`, `\|` | Green, red, yellow, cyan |
+| 3 | Up arrow; start typing an earlier line | History; a grey hint, Right arrow accepts it |
+| 3 | Ctrl-C on a half-typed line; then Ctrl-D | A new prompt; the shell exits and saves the history |
+| 3 | `echo one > /tmp/o.txt; echo two >> /tmp/o.txt; cat /tmp/o.txt` | `one`, `two` |
+| 3 | `ls nope 2> /tmp/e.txt; cat /tmp/e.txt` | The error appears only through `cat` |
+| 3 | `ls nope src &> /tmp/b.txt; cat /tmp/b.txt` | The error and the listing, both in one file |
+| 4 | `false && echo A \|\| echo B; echo C` | `B`, `C` |
+| 4 | `ls src \| wc -l` | The number of files in `src` |
+| 4 | `cat src/main.rs \| grep fn \| wc -l` | A number: three programs in one pipe |
+| 4 | `cd / \| cat; pwd` | The folder has not changed |
+| 4 | `exit 3 \| cat; echo alive` | `alive`: the shell keeps running |
+| 4 | `alias ll='ls -l'; ll src` | Long listing of `src` |
+| 4 | `alias l='ll -a'; l tests` | Chain `l` -> `ll` -> `ls -l -a` |
+| 4 | `alias ls='ls -a'; ls; unalias ls` | No endless loop, hidden files shown |
+| 5 | `./tests/run.sh` (in bash) | `10 tests, all passed` |
+| 6 | `echo 'single $HOME' "double $HOME"` | `single $HOME double /home/...` |
+| 6 | `echo a"b"'c'$HOME` | `abc/home/...`: one argument from four parts |
+| 6 | `ls \|`, then `echo 'abc` | `syntax error: unexpected end of line`, `syntax error: missing closing '` |
+| 6 | `X=hello; sh -c 'echo child: $X'` | `child:`: not exported |
+| 6 | `export X; sh -c 'echo child: $X'` | `child: hello` |
+| 6 | `Y=only sh -c 'echo $Y'; echo [$Y]` | `only`, then `[]`: only for that command |
+| 6 | `printf [%s] "$NOPE" x; echo` | `[][x]`: the quoted empty variable stays one argument |
+| 7 | `sleep 5 &`, then `jobs` | `[1] 12345`, `[1] Running  sleep 5` |
+| 7 | Wait 5 seconds, press Enter | `[1] Done  sleep 5` |
+| 7 | `sleep 100 &`, `kill $!`, press Enter | `[1] Exit 143  sleep 100` (128 + SIGTERM 15) |
+| 7 | `sleep 100 &`, Ctrl-C at the prompt, `jobs` | The job still runs (own process group); then `kill $!` |
+| 7 | `sleep 2 & sleep 1 &`, then `wait` | Waits about 2 seconds |
+| - | `./target/release/rshell -c 'echo hi; exit 3'; echo $?` (in bash) | `hi`, then `3` |
+
 ## Main commands
 
 ### Build and test
@@ -71,7 +123,7 @@ Builtins run inside the shell process itself, not as separate programs.
 | `cd DIR` | Goes to `DIR` |
 | `pwd` | Prints the current folder |
 | `ls` | Lists the current folder, sorted by name, hidden files left out |
-| `ls PATH...` | Lists each path. With more than one, every listing gets a `PATH:` header |
+| `ls PATH...` | Lists the paths in name order: files first as plain names, then each folder with a `FOLDER:` header, like the real `ls` |
 | `ls -a` | Also shows hidden files (names starting with `.`) |
 | `ls -l` | One file per line with its type (`d` folder, `l` symlink, `-` file), size in bytes and name |
 | `ls -la` | Options can be combined, in one word or separately (`ls -l -a`) |
@@ -587,8 +639,7 @@ pipes work with them.
 - Lines read from a pipe are read ahead in blocks, so a program that reads stdin (`cat` with no
   arguments) may miss lines the shell already read.
 - `ls -a` does not show `.` and `..`, because `read_dir` does not return them. `ls -l` shows only
-  the type, size and name. `ls` sorts by bytes, so capital letters come first. `ls FILE DIR`
-  gives the file a header too; the real `ls` lists files first, without headers.
+  the type, size and name. `ls` sorts by bytes, so capital letters come first.
 - `exit abc` prints an error and keeps the shell running. Bash prints the error and exits with 2.
 - System error messages end with Rust's `(os error N)`. `libc::strerror` could remove it, but I
   use `libc` only for Ctrl-C.
