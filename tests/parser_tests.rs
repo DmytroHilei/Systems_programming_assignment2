@@ -1,25 +1,30 @@
 // SPDX-License-Identifier: MIT
 
 //! Tests for the parser's public interface: parse(line) -> AST.
-//! Made-up input, so the expected result is always known.
-//! Run with `cargo test`.
+//!
+//!   input line --parse--> AST --assert_eq!--> the AST we expect
+//!
+//! Only parsing: nothing is expanded or run (tests/run.sh checks the running shell).
+//! Made-up input, so the expected result is always known. Run with `cargo test`.
 
 use rshell::ast::{ChainOp, Command, List, RedirectKind, Word, WordPart};
 use rshell::error::ShellError;
 use rshell::parser::parse;
 
 // Helpers: build the expected AST pieces with less typing.
+//   plain("ls") -> Word { parts: [Plain("ls")] }
 fn plain(text: &str) -> Word {
     Word {
         parts: vec![WordPart::Plain(text.to_string())],
     }
 }
 
+// A line that must parse and must not be empty -> its List.
 fn parse_ok(line: &str) -> List {
     parse(line).unwrap().expect("line is not empty")
 }
 
-// The only command of a line with one pipeline of one command.
+// The only command of a line with one pipeline of one command:  "ls -l" -> Command ls -l
 fn single(line: &str) -> Command {
     let list = parse_ok(line);
     assert!(list.rest.is_empty());
@@ -27,7 +32,7 @@ fn single(line: &str) -> Command {
     list.first.commands[0].clone()
 }
 
-// Empty and blank lines give no AST, not an error.
+// "", "   ", "\t" -> Ok(None): no AST, not an error.
 #[test]
 fn empty_line() {
     assert!(parse("").unwrap().is_none());
@@ -35,14 +40,14 @@ fn empty_line() {
     assert!(parse("\t").unwrap().is_none());
 }
 
-// Words are split on spaces and tabs.
+// "ls  -la\tsrc" -> words [ls, -la, src]: split on spaces and tabs.
 #[test]
 fn simple_words() {
     let cmd = single("ls  -la\tsrc");
     assert_eq!(cmd.words, vec![plain("ls"), plain("-la"), plain("src")]);
 }
 
-// Quotes keep spaces; single quotes keep $ as text; double quotes expand it.
+// echo 'a b' "c $X" '$Y' ""  ->  [Quoted(a b)]  [Quoted(c ), Var(X)]  [Quoted($Y)]  [Quoted()]
 #[test]
 fn quotes() {
     let cmd = single(r#"echo 'a b' "c $X" '$Y' """#);
@@ -65,7 +70,7 @@ fn quotes() {
     );
 }
 
-// Parts with no space between them are one word.
+// a"b"'c'$D${E}$?$!  ->  ONE word with 7 parts: Plain a, Quoted b, Quoted c, Var D, E, ?, !
 #[test]
 fn glued_parts() {
     let cmd = single(r#"echo a"b"'c'$D${E}$?$!"#);
@@ -83,13 +88,13 @@ fn glued_parts() {
     );
 }
 
-// A "$" with no name after it is plain text.
+// echo $ 5$  ->  words "$" and "5$": a $ with no name after it is plain text.
 #[test]
 fn lone_dollar() {
     assert_eq!(single("echo $ 5$").words[1..], [plain("$"), plain("5$")]);
 }
 
-// Operators in order, and "||" is not two pipes.
+// a && b || c ; d;  ->  ops [And, Or, Seq]; the last ";" is list_end, not an operator.
 #[test]
 fn chaining() {
     let list = parse_ok("a && b || c ; d;");
@@ -98,7 +103,7 @@ fn chaining() {
     assert_eq!(list.rest[2].1.commands[0].words, vec![plain("d")]);
 }
 
-// `&` marks the pipeline before it as background; "&&" is still one operator.
+// sleep 1 & echo a && echo b &  ->  sleep and "echo b" background, ops [Seq, And].
 #[test]
 fn background() {
     let list = parse_ok("sleep 1 & echo a && echo b &");
@@ -109,7 +114,7 @@ fn background() {
     assert!(list.rest[1].1.background); // echo b &
 }
 
-// Pipes, with and without spaces around them.
+// ls|grep x | wc -l  ->  one pipeline of 3 commands (spaces around | are optional).
 #[test]
 fn pipes() {
     let list = parse_ok("ls|grep x | wc -l");
@@ -117,7 +122,7 @@ fn pipes() {
     assert_eq!(names, vec![&plain("ls"), &plain("grep"), &plain("wc")]);
 }
 
-// Every redirect kind; "2>" is an operator, "2 >" is the word 2 and ">".
+// > >> 2> 2>> &>  ->  Out Append Err ErrAppend Both.  "echo 2 >f": 2 is a word, > is Out.
 #[test]
 fn redirects() {
     let cmd = single("cmd > a >> b 2> c 2>> d &> e");
@@ -131,7 +136,8 @@ fn redirects() {
     assert_eq!(cmd.redirects[0].kind, Out);
 }
 
-// NAME=value only before the command; spaces around "=" make it plain words.
+// X=1 Y= cmd Z=2  ->  assignments X=1, Y=(empty); Z=2 after the command is a plain word.
+// X = 1 (spaces)  ->  three words, no assignment.
 #[test]
 fn assignments() {
     let cmd = single("X=1 Y= cmd Z=2");
@@ -146,7 +152,7 @@ fn assignments() {
     assert!(single("X = 1").assignments.is_empty());
 }
 
-// An unclosed quote names the quote; a " inside '...' does not count.
+// echo 'a -> "missing closing '";  echo "a 'b' -> "missing closing \"";  echo '"' is fine.
 #[test]
 fn unclosed_quotes() {
     let message = |line| parse(line).unwrap_err().to_string();
@@ -155,7 +161,7 @@ fn unclosed_quotes() {
     assert!(parse("echo '\"'").is_ok());
 }
 
-// Bad input is a Parse error (status 2), not a panic.
+// | ls,  ls |,  ls && && ls, ...  ->  Err(Parse) ($? = 2), never a panic.
 #[test]
 fn syntax_errors() {
     for line in [

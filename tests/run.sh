@@ -2,36 +2,40 @@
 # SPDX-License-Identifier: MIT
 #
 # Integration tests: run the compiled shell binary and check what it prints.
+#
+#   a fresh temp folder with known files (a.txt b.txt c.rs .hidden dir/)
+#   for each  check NAME INPUT EXPECTED:
+#     INPUT lines --stdin--> rshell --stdout+stderr--> same as EXPECTED?  -> "ok" / "FAIL"
+#   at the end: "10 tests, all passed"   (exit code 0, or 1 if any failed)
+#
+# stdin is not a terminal, so rshell prints no prompt and the output compares exactly.
 # Only the binary is used, never the Rust code, so any shell can be tested:
 #   cargo build --release && ./tests/run.sh
 #   SHELL_BIN=./target/debug/rshell ./tests/run.sh
-#   SHELL_BIN=/bin/bash ./tests/run.sh      (bash fails "tilde and dot", because it does
-#                                            not expand ., and "alias", because it expands
-#                                            aliases only when interactive)
-#
-# Each test feeds a few lines on stdin, like typing them, and compares stdout+stderr
-# with the expected text. With stdin not a terminal, rshell prints no prompt, so the
-# output can be compared exactly.
+#   SHELL_BIN=/bin/bash ./tests/run.sh   (bash fails "tilde and dot": it does not expand .,
+#                                         and "alias": it expands aliases only interactively)
 
-BIN=${SHELL_BIN:-./target/release/rshell}
+BIN=${SHELL_BIN:-./target/release/rshell} # ${X:-default}: X if set, else the default
 fail=0
 count=0
 
-if [ ! -x "$BIN" ]; then
+if [ ! -x "$BIN" ]; then # -x: the file exists and can be run
     echo "no shell binary at $BIN (build it, or set SHELL_BIN)" >&2
     exit 2
 fi
 BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN") # Absolute: the tests cd around
 
 # check NAME INPUT EXPECTED: feed INPUT, pass if the output is exactly EXPECTED.
+#   check "chaining" "false || echo or" "or"   -> ok   chaining
 # $(...) drops the output's trailing newlines, so the expected text is written without one.
 check() {
     count=$((count + 1))
-    out=$(printf '%s\n' "$2" | "$BIN" 2>&1)
+    out=$(printf '%s\n' "$2" | "$BIN" 2>&1) # 2>&1: errors into the same output
     if [ "$out" = "$3" ]; then
         echo "ok   $1"
     else
         echo "FAIL $1"
+        # Newlines shown as | so both texts fit on one line each
         echo "     expected: $(printf '%s' "$3" | tr '\n' '|')"
         echo "     got:      $(printf '%s' "$out" | tr '\n' '|')"
         fail=1
@@ -45,14 +49,14 @@ mkdir "$tmp/dir"
 touch "$tmp/a.txt" "$tmp/b.txt" "$tmp/c.rs" "$tmp/.hidden"
 cd "$tmp" || exit 2
 
-# cd changes the shell's own folder, and pwd (a builtin) shows it; cd alone goes $HOME.
+# cd changes the shell's own folder, pwd shows it; cd alone goes to $HOME.
 check "cd + pwd" "cd dir
 pwd
 cd
 pwd" "$tmp/dir
 $HOME"
 
-# ls lists sorted names, one per line into a pipe, hidden files only with -a.
+# ls: sorted names, one per line into a pipe; hidden files only with -a.
 check "ls, ls -a" "ls | cat
 ls -a dir/.. | grep hid" "a.txt
 b.txt
@@ -70,8 +74,8 @@ check "tilde and dot" "echo ~ ~/x
 echo ./a.txt" "$HOME $HOME/x
 $tmp/a.txt"
 
-# Output of one program goes straight into the next; works with builtins too. A builtin in a
-# pipe cannot change the shell (bash runs it in a subshell): cd and exit have no effect.
+# Pipes between programs and with builtins; a builtin in a pipe cannot change the shell
+# (it runs on a copy, like bash's subshell): cd and exit there have no effect.
 check "pipes" "printf 'b\na\nc\n' | sort | head -2
 ls | grep rs
 cd dir | cat
@@ -93,7 +97,7 @@ two
 again
 1"
 
-# && runs on success, || on failure, ; always; $? is the last status.
+# && runs on success, || on failure, ; always; $? is the last status (\$ = a literal $).
 check "chaining" "true && echo and
 false && echo never
 false || echo or
@@ -111,8 +115,8 @@ hi" "hello world
 .hidden
 rshell: hi: command not found" # The error text is rshell's own
 
-# Shell variables stay in the shell; export passes them to programs; unset removes them,
-# also ones that came from the environment.
+# X=1 stays in the shell, export passes it to programs, Y=only cmd is for cmd only,
+# unset removes variables (also ones from the environment, like HOME).
 check "variables" "X=1
 echo \$X \"\${X}2\" '\$X'
 sh -c 'echo [\$X]'
@@ -130,7 +134,7 @@ only
 [] []
 [] []"
 
-# & runs in the background: the next command does not wait; wait collects it.
+# & runs in the background (the next command does not wait), wait collects it;
 # $! is the job's process ID, so kill $! stops the sleep and wait returns at once.
 check "background" "sh -c 'sleep 0.3; echo late' &
 echo early
@@ -142,6 +146,7 @@ echo after kill" "early
 late
 after kill"
 
+# Summary line and exit code: 0 if all passed
 echo
 echo "$count tests, $(if [ $fail = 0 ]; then echo "all passed"; else echo "some FAILED"; fi)"
 exit $fail

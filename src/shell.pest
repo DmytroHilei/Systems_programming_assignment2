@@ -1,57 +1,67 @@
 // SPDX-License-Identifier: MIT
 
 // Grammar of one input line. parser.rs turns the matched rules into ast.rs types.
-// PEG rules: `|` tries the choices in order and takes the first that fits, so a longer
-// operator must come before its prefix ("&&" before "&", "2>>" before "2>").
+//
+//   line        echo "hi $U" > f && ls | wc -l
+//    list       pipelines joined by && || ; &
+//     pipeline  ls | wc -l
+//      command  [assignments] words and redirects:   X=1 grep fn > f
+//       word    one argument, parts glued together:  a"b c"$D
+//        parts  plain  'single'  "double"  $variable
+//
+// PEG: `|` tries the choices in order and takes the first that fits, so a longer operator
+// must come before its prefix ("&&" before "&", "2>>" before "2>").
 // Rule kinds:
 //   {  }  normal: spaces between the parts are skipped (WHITESPACE below)
 //   ${ }  compound-atomic: no spaces skipped inside, inner rules still give pairs
 //   @{ }  atomic: no spaces skipped, one pair for the whole match
 //   _{ }  silent: matches, but gives no pair of its own
 
-// The whole line: nothing (blank line) or a list, and nothing left over
+// The whole line: nothing (blank line) or a list, and nothing left over.
+// SOI/EOI = start/end of input. `ls |`: the | has no command after it, so it is left
+// over before EOI -> syntax error
 line = { SOI ~ list? ~ EOI }
 
-// a && b || c ; d & e   (";" or "&" at the very end is allowed, like in bash)
-// "&&" before "&": ordered choice. `&` after a pipeline = run it in the background
+// a && b || c ; d & e      (";" or "&" at the very end is allowed: list_end)
+// `&` after a pipeline = run it in the background
 list     = { pipeline ~ (chain_op ~ pipeline)* ~ list_end? }
 chain_op = { "&&" | "||" | ";" | "&" }
 list_end = { ";" | "&" }
 
-// a | b | c   ("|" not followed by another "|", which would be "||")
+// a | b | c      !"|" = "not followed by |": "a || b" is a list, not two pipes
 pipeline = { command ~ ("|" ~ !"|" ~ command)* }
 
-// [NAME=value...] word-or-redirect..., or only assignments (`X=1`)
-// Redirect before word: "2>" must not be read as the word "2"
+// X=1 Y=2 cmd arg > f      or only assignments: X=1
+// redirect before word: "2>f" must not be read as the word "2"
 command = { assignment* ~ (redirect | word)+ | assignment+ }
 
-// X=1 with no spaces: `X = 1` is three words. The value can be empty (`X=`)
+// X=1 with no spaces (`X = 1` is three words). The value can be empty: X=
 assignment = ${ name ~ "=" ~ word? }
 name       = @{ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
 
+// > out.txt     2>> err.log     &> all.txt
 redirect    = { redirect_op ~ word }
 redirect_op = { "2>>" | "2>" | "&>" | ">>" | ">" }
 
-// One argument: parts glued together with no space, e.g. "a b"'c'$X is one word
+// One argument: parts glued together with no space:  "a b"'c'$X is one word
 word = ${ (single_quoted | double_quoted | variable | plain)+ }
 
-// '...': everything taken as is, no $ inside
+// 'a $X'   everything as is, $X stays text
 single_quoted = @{ "'" ~ (!"'" ~ ANY)* ~ "'" }
-// "...": text and $VARs
+// "a $X"   text and variables
 double_quoted = ${ "\"" ~ (variable | double_text)* ~ "\"" }
 double_text   = @{ (!("\"" | variable) ~ ANY)+ }
 
-// $NAME, ${NAME}, $? (last status), $! (last background job). A "$" not followed by a
-// name stays plain text
+// $NAME  ${NAME}  $? (last status)  $! (last background pid)
+// A "$" with no name after it is plain text: echo $ 5$ -> "$ 5$"
 variable = ${ "$" ~ ("{" ~ var_name ~ "}" | var_name) }
 var_name = @{ "?" | "!" | name }
 
-// Unquoted text: up to a space, quote, operator or $VAR.
-// `<` (input redirect) is not supported, but it still ends a word, so `a<b` is a syntax
-// error instead of one strange word
+// Unquoted text, up to a space, quote, operator or $VAR:  ls  -la  *.rs  ~/x
+// `<` is not supported but still ends a word: `a<b` -> "unexpected '<'", not one word
 plain   = @{ (!(special | variable) ~ ANY)+ }
 special = _{ WHITESPACE | "\n" | "'" | "\"" | "|" | "&" | ";" | ">" | "<" }
 
-// Skipped between the parts of normal rules. No newline: main gives the parser one line
-// at a time, so a newline inside a line would be a mistake, not a space
+// Skipped between the parts of normal rules. No newline: the parser gets one line at a
+// time, so a newline inside a line would be a mistake, not a space
 WHITESPACE = _{ " " | "\t" }

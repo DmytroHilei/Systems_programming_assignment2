@@ -1,8 +1,21 @@
 // SPDX-License-Identifier: MIT
 
 //! Commands the shell runs itself instead of starting a program.
+//!
+//!   exec (run_single / start_piped)
+//!     is_builtin(name)? -- no  --> spawn a child process
+//!                       -- yes --> run_builtin --> match name --> cd / ls / exit / ...
+//!                                                   Ok(code) -> $?,  Err -> report -> $?
+//!
+//! Why builtins: they must change the shell itself (cd its folder, export its variables,
+//! exit stops it); a child process could only change its own copy. ls and pwd would work
+//! as programs too; ls is our own because the task asks for it.
+//!
 //! Each takes its arguments (without the name) and where to write, and returns $?.
-//! Output goes to `out`/`err`, not println!, so redirects and pipes work for them too.
+//! Output goes to `out`/`err` (&mut dyn Write), not println!, so redirects and pipes work:
+//!   ls        out = the terminal
+//!   ls > f    out = the file
+//!   ls | wc   out = a buffer, which exec turns into a pipe
 
 use std::env;
 use std::fs::{self, Metadata};
@@ -31,7 +44,12 @@ enum Layout {
     Long,  // -l: type, size, name per line
 }
 
-// Calls the builtin named argv[0]. Errors are printed to `err` here.
+// Calls the builtin named argv[0] and turns its result into $?.
+//
+//   ["cd", "/tmp"] -> name "cd", args ["/tmp"] -> cd(..) -> Ok(0)                 -> $? = 0
+//   ["cd", "/no"]  -> name "cd", args ["/no"]  -> cd(..) -> Err -> report to err  -> $? = 1
+//                     "rshell: cd: /no: No such file or directory (os error 2)"
+//
 // `to_terminal`: whether `out` is the terminal; only ls cares (see Layout).
 pub fn run_builtin(
     argv: &[String],
@@ -65,8 +83,15 @@ pub fn run_builtin(
     }
 }
 
-// cd [dir]: no argument -> $HOME.
-// Must be a builtin: a child changing its own folder would not move the shell.
+// cd [dir]: changes the shell's current folder.
+//
+//   cd         -> $HOME                 -> set_current_dir -> $? = 0
+//   cd /tmp    -> "/tmp"                -> set_current_dir -> $? = 0
+//   cd /no     -> set_current_dir fails -> "rshell: cd: /no: No such file ..."   $? = 1
+//   cd a b     -> "cd: too many arguments"
+//
+// Must be a builtin: the current folder belongs to a process, so a child changing its
+// own folder would not move the shell. `~` is already expanded: cd gets a ready path.
 fn cd(args: &[String], shell: &mut Shell) -> Result<i32, ShellError> {
     let dir = match args {
         [] => shell
@@ -86,7 +111,24 @@ fn write_error(name: &str) -> impl FnOnce(io::Error) -> ShellError + '_ {
 }
 
 // ls [-a] [-l] [path...]: our own listing with read_dir, not /bin/ls.
-// A bad path is reported and skipped, the others are still listed (like ls).
+//
+// Workflow:
+//   1. flags: "-la" = "-l -a"      -a: hidden files too     -l: type, size, name
+//   2. no path -> "."
+//   3. layout:  -l -> Long,   to a terminal -> Row,   to a file or pipe -> Lines
+//   4. sort the paths: files are printed first, together, like names in one folder;
+//      then each folder with list_dir (a "folder:" header if there are several paths)
+//
+//   ls            Cargo.toml  src  t.sh          Row: one line, for a person
+//   ls | wc -l    3                              Lines: one name per line, countable
+//   ls -l         -          6 Cargo.toml        Long: type (d folder, l link, - file),
+//                 d       4096 src                     size in bytes, name
+//   ls *.rs src   a.rs  b.rs                         files first, as plain names
+//                                                    (blank line)
+//                 src:                               then each folder with a header
+//                 main.rs
+//
+// A bad path is reported and skipped, the others are still listed (like ls): $? = 1.
 fn ls(
     args: &[String],
     out: &mut dyn Write,
@@ -125,29 +167,43 @@ fn ls(
         (false, false) => Layout::Lines,
     };
 
+    // 4. Sort the paths: missing -> error now, file -> `files`, folder -> `folders`
+    paths.sort(); // Name order, not argument order, like ls
     let mut status = 0;
-    for (i, path) in paths.iter().enumerate() {
-        // Several paths: a "path:" header each, blank line between them
+    let mut files: Vec<(String, Metadata)> = Vec::new();
+    let mut folders: Vec<&str> = Vec::new();
+    for path in &paths {
+        if Path::new(path).is_dir() {
+            folders.push(path);
+        } else {
+            // symlink_metadata: a link is shown as a link ('l' with -l), not followed
+            match fs::symlink_metadata(path) {
+                Ok(meta) => files.push((path.to_string(), meta)),
+                Err(e) => status = report(&ShellError::Io(format!("ls: {path}"), e), err),
+            }
+        }
+    }
+    // Files together, like the names inside one folder
+    let mut printed = !files.is_empty();
+    print_entries(&files, layout, out).map_err(write_error("ls"))?;
+    for folder in folders {
+        // Several paths: a "folder:" header, after a blank line if something came before
         if paths.len() > 1 {
-            let blank = if i > 0 { "\n" } else { "" };
-            writeln!(out, "{blank}{path}:").map_err(write_error("ls"))?;
+            let blank = if printed { "\n" } else { "" };
+            writeln!(out, "{blank}{folder}:").map_err(write_error("ls"))?;
         }
-        if let Err(e) = list_dir(Path::new(path), show_hidden, layout, out) {
-            status = report(&ShellError::Io(format!("ls: {path}"), e), err);
+        if let Err(e) = list_dir(Path::new(folder), show_hidden, layout, out) {
+            status = report(&ShellError::Io(format!("ls: {folder}"), e), err);
         }
+        printed = true;
     }
     Ok(status)
 }
 
-// Prints one folder, sorted by name. Hidden files only with -a.
-// A file instead of a folder is printed by itself, like ls does.
-// Returns io::Result: the caller adds the path to the error message.
+// One folder -> its names, printed in the layout.
+//   read_dir -> skip .hidden (unless -a) -> sort by name -> print_entries
+// Returns io::Result: the caller adds the folder to the error message.
 fn list_dir(path: &Path, show_hidden: bool, layout: Layout, out: &mut dyn Write) -> io::Result<()> {
-    if !path.is_dir() {
-        let meta = fs::symlink_metadata(path)?; // Also the "No such file" error for a bad path
-        return print_entries(&[(path.display().to_string(), meta)], layout, out);
-    }
-
     let mut entries: Vec<(String, Metadata)> = Vec::new();
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -204,7 +260,16 @@ fn type_char(meta: &Metadata) -> char {
     }
 }
 
-// exit [code]: sets shell.exit_code, the REPL stops after this line.
+// exit [code]: stops the shell, but not at once: it only sets shell.exit_code.
+//
+//   exit 3; echo hi
+//     exit        shell.exit_code = Some(3)
+//     run_list    sees Some -> break: echo hi does not run
+//     main loop   `while exit_code.is_none()` ends -> history saved -> process exits with 3
+//
+//   exit         -> the last $? (like bash)     exit abc      -> error, $? = 2, keeps running
+//   exit 3       -> 3                           exit 3 | cat  -> nothing (runs on a copy)
+// Not std::process::exit(): the shell still has to finish cleanly (save the history).
 fn exit(args: &[String], shell: &mut Shell) -> Result<i32, ShellError> {
     // Slice patterns: match on how many arguments there are
     let code = match args {
@@ -218,17 +283,23 @@ fn exit(args: &[String], shell: &mut Shell) -> Result<i32, ShellError> {
     Ok(code)
 }
 
-// pwd: prints the current folder. Arguments are ignored (bash's -L/-P are not supported).
+// pwd: prints the current folder.      cd /tmp; pwd -> /tmp
+// Arguments are ignored (bash's -L/-P are not supported).
 fn pwd(out: &mut dyn Write) -> Result<i32, ShellError> {
     let dir = env::current_dir().map_err(|e| ShellError::Io(String::from("pwd"), e))?;
     writeln!(out, "{}", dir.display()).map_err(write_error("pwd"))?;
     Ok(0)
 }
 
-// alias               list all, sorted
-// alias name          show one
-// alias name=value    define (expansion already glued `ll='ls -l'` into one argument
-//                     "ll=ls -l", so splitting at the first = gives name and text)
+// alias: defines or shows aliases (they are replaced in expand::expand_aliases).
+//
+//   alias ll='ls -l'   argument "ll=ls -l" -> split at the first = -> set_alias(ll, "ls -l")
+//   alias              alias la='ls -a'          all, sorted by name
+//                      alias ll='ls -l'
+//   alias ll           alias ll='ls -l'          one
+//   alias nope         "alias: nope: not found"  $? = 1
+//
+// The quotes are already gone: expansion glued `ll='ls -l'` into one argument "ll=ls -l".
 // Stops at the first unknown name.
 fn alias(args: &[String], shell: &mut Shell, out: &mut dyn Write) -> Result<i32, ShellError> {
     if args.is_empty() {
@@ -259,7 +330,11 @@ fn alias(args: &[String], shell: &mut Shell, out: &mut dyn Write) -> Result<i32,
     Ok(0)
 }
 
-// unalias name...: removes aliases. Stops at the first unknown name.
+// unalias name...: removes aliases.
+//   unalias ll     remove_alias -> true             $? = 0
+//   unalias nope   "unalias: nope: not found"       $? = 1
+//   unalias        usage error
+// Stops at the first unknown name.
 fn unalias(args: &[String], shell: &mut Shell) -> Result<i32, ShellError> {
     if args.is_empty() {
         return Err(ShellError::Usage(String::from(
@@ -274,9 +349,14 @@ fn unalias(args: &[String], shell: &mut Shell) -> Result<i32, ShellError> {
     Ok(0)
 }
 
-// export               list exported variables, sorted
-// export NAME=value    set and export
-// export NAME          export an existing variable (or one set later)
+// export: marks variables to be passed to children (see Shell::export).
+//
+//   export X=1     split at = -> ("X", Some("1")) -> X=1 in vars, X marked
+//   export X       ("X", None)                     -> only marks X (value set now or later)
+//   export         export X="1"                       everything marked, sorted
+//   export 1X=5    "export: '1X=5': not a valid identifier"   $? = 1
+//
+//   export X=1; sh -c 'echo $X'    -> 1        (with X=1 only, no export: empty line)
 fn export(args: &[String], shell: &mut Shell, out: &mut dyn Write) -> Result<i32, ShellError> {
     if args.is_empty() {
         let mut vars = shell.exported_vars();
@@ -301,7 +381,10 @@ fn export(args: &[String], shell: &mut Shell, out: &mut dyn Write) -> Result<i32
     Ok(0)
 }
 
-// unset NAME...: removes variables. No arguments: nothing to do, like bash.
+// unset NAME...: removes variables (see Shell::unset).
+//   X=1; unset X; echo $X       empty
+//   unset HOME; echo $HOME      empty, and children do not get HOME either
+//   unset                       nothing to do, like bash
 fn unset(args: &[String], shell: &mut Shell) -> Result<i32, ShellError> {
     for name in args {
         if !is_valid_name(name) {
@@ -315,6 +398,9 @@ fn unset(args: &[String], shell: &mut Shell) -> Result<i32, ShellError> {
 }
 
 // jobs: lists the background jobs that were not reported as done yet.
+//   sleep 100 &    [1] 12345
+//   jobs           [1] Running  sleep 100
+// A finished job is removed by reap_jobs before the next prompt, so it is not listed.
 fn jobs(shell: &Shell, out: &mut dyn Write) -> Result<i32, ShellError> {
     for job in &shell.jobs {
         writeln!(out, "[{}] Running  {}", job.id, job.command).map_err(write_error("jobs"))?;
@@ -323,6 +409,11 @@ fn jobs(shell: &Shell, out: &mut dyn Write) -> Result<i32, ShellError> {
 }
 
 // wait: blocks until every background job has finished, then forgets them.
+//
+//   sleep 1 & sleep 2 &     jobs = [1: sleep 1, 2: sleep 2]
+//   wait                    blocks ~2 s -> jobs = [] -> prompt
+//
+// Blocking child.wait(), not try_wait like reap_jobs: here waiting is the point.
 // Returns the status of the last process waited for (bash returns 0 here).
 fn wait(shell: &mut Shell) -> Result<i32, ShellError> {
     let mut status = 0;

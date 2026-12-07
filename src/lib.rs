@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-//! The shell as a library: everything except the REPL loop.
-//! main.rs only reads lines and calls into these modules, so tests/ can test
-//! them directly (same idea as building the tests without main.o in ptop).
+//! The shell as a library: everything except the REPL loop (main.rs). That way tests/
+//! can call the modules directly (like building ptop's tests without main.o).
 //!
-//! Flow for one line:
-//!   parser::parse -> exec::run_list -> for each pipeline: expand (aliases, $VAR, ~, ., *),
-//!   then run it (builtins in the shell, programs as children)
+//! One line through the modules:
+//!
+//!   "ls *.rs | wc -l"
+//!     -> parser   text -> AST (ast.rs types)           List { Pipeline [ls *.rs, wc -l] }
+//!     -> exec     run_list -> run_pipeline, for each pipeline:
+//!          -> expand    aliases, $VAR, ~, ., *        ["ls", "main.rs", "shell.rs"], ["wc", "-l"]
+//!          -> run       builtins in the shell (builtins.rs), programs as children
+//!     -> $? stored in shell.rs; errors are error.rs ShellError
 
 pub mod ast; // Types the parser produces: list, pipeline, command, word, redirect
 pub mod builtins; // cd, ls, pwd, exit, alias, unalias, export, jobs, wait
