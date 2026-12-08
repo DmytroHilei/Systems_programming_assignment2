@@ -63,6 +63,8 @@ and type each line. Several commands joined with `;` can be pasted as one line.
 | 6 | `export X; sh -c 'echo child: $X'` | `child: hello` |
 | 6 | `Y=only sh -c 'echo $Y'; echo [$Y]` | `only`, then `[]`: only for that command |
 | 6 | `printf [%s] "$NOPE" x; echo` | `[][x]`: the quoted empty variable stays one argument |
+| 6 | `N=$(ls src \| wc -l); echo "$N files"` | The number of files in `src`: the output of a command became a variable |
+| 6 | `X="a b"; printf [%s] $X "$X"; echo` | `[a][b][a b]`: without quotes the value is split at the space |
 | 7 | `sleep 5 &`, then `jobs` | `[1] 12345`, `[1] Running  sleep 5` |
 | 7 | Wait 5 seconds, press Enter | `[1] Done  sleep 5` |
 | 7 | `sleep 100 &`, `kill $!`, press Enter | `[1] Exit 143  sleep 100` (128 + SIGTERM 15) |
@@ -81,6 +83,7 @@ and type each line. Several commands joined with `;` can be pasted as one line.
 | `cargo run` | Builds and starts the shell |
 | `./tests/run.sh` | Runs the integration tests against `target/release/rshell` |
 | `SHELL_BIN=path ./tests/run.sh` | Runs the integration tests against another shell binary |
+| `nu tests/tests.nu $PWD/target/release/rshell` | Runs the teacher's grading tests (needs [nushell](https://www.nushell.sh)) |
 | `cargo test` | Runs the parser and highlighter tests written in Rust |
 | `cargo fmt` | Formats the code (100 columns, see `rustfmt.toml`) |
 | `cargo clippy` | Runs the linter |
@@ -307,6 +310,9 @@ per command, so this cannot loop. One alias can point to another (`alias l=ll`).
 | `Z=1 cmd` | `cmd` sees `Z=1`, the shell does not keep it |
 | `unset X` | Removes `X`. Programs do not get it either, even if it came from the environment |
 | `echo '$X'` | Single quotes: no replacement, prints `$X` |
+| `X=$(cmd)` | Runs `cmd` and stores what it printed, without the newlines at the end |
+| `echo "$(cmd)"` | The output of `cmd` as one argument |
+| `echo $X $(cmd)` | Without quotes the value is split at spaces and newlines: `X="a b"` gives two arguments |
 
 Variables that came from the environment (`HOME`, `PATH`, ...) are already exported. Changing one
 changes it for programs too.
@@ -314,6 +320,11 @@ changes it for programs too.
 The shell never changes its own environment with `std::env::set_var`, which is `unsafe` in Rust
 2024. Instead, the exported variables are handed to every program the shell starts, and the unset
 ones are taken out of each program's environment.
+
+`$(cmd)` can hold a whole line (`$(a | b; c && d)`), and they can be nested. The command runs on a
+copy of the shell, the same way as a builtin in a pipe, so `$(cd /tmp; X=1)` changes nothing in the
+shell. Its stdout goes into a pipe instead of the terminal, and a thread reads the pipe into a
+string while the command runs, so a long output cannot block it.
 
 <!-- ![variables](docs/screenshots/14-variables.png) -->
 
@@ -460,8 +471,18 @@ interactive). That is a good check that the tests describe real shell behaviour.
 The script is written in `sh` and not in Rust on purpose, as the teacher recommended: in a Rust test
 it is too easy to call internal functions instead of running the binary.
 
-`cargo test` also runs 12 parser tests (`tests/parser_tests.rs`) and 2 highlighter tests (in
+`cargo test` also runs 13 parser tests (`tests/parser_tests.rs`) and 2 highlighter tests (in
 `src/helper.rs`).
+
+`tests/tests.nu` is the teacher's grading script, copied from the course repository. It has 30
+tests and needs nushell (`cargo install nu --version 0.113.1 --locked` works with Rust 1.94). Give it
+an absolute path, because one test starts the shell from inside itself:
+
+```
+$ cargo build --release && nu tests/tests.nu $PWD/target/release/rshell
+...
+30/30 tests passed
+```
 
 <!-- ![tests](docs/screenshots/16-tests.png) -->
 
@@ -629,8 +650,11 @@ pipes work with them.
   file.
 - `jobs` may still list a job that has just finished, until the next prompt collects it. There is no
   `fg`, `bg` or `kill %1` (but `kill $!` works).
-- No backslash escapes (`echo a\ b`, `"\$X"`), no `<` input redirect and no `$(...)` command
-  substitution.
+- No backslash escapes (`echo a\ b`, `"\$X"`) and no `<` input redirect.
+- After `X=$(false)`, `$?` is 0 (bash gives the status of the command inside). An empty `$()` is a
+  syntax error, and `$(...)` cannot go over several lines.
+- Only words with no quotes at all are split: `"a"$X` with `X="b c"` stays one argument `ab c`
+  (bash gives `ab` and `c`). The split result is not globbed either.
 - `~`, `.` and `*` are not expanded in words that also have quotes or `$`: `~/"my dir"` stays as it
   is. Wildcards work only in the last part of a path: `src/*.rs` works, `*/main.rs` does not.
 - `~user` (another user's home folder) is not expanded.

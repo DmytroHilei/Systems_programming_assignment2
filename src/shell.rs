@@ -7,6 +7,7 @@
 //!    |- exported    names for children     export X
 //!    |- removed     unset env names        unset HOME
 //!    |- aliases     name -> text           alias ll='ls -l'
+//!    |- capture     inside $(...): the pipe that stdout goes into
 //!    `- last_status ($?), exit_code, jobs, interactive, last_background_pid ($!)
 //!
 //! The shell never changes its own environment (std::env::set_var is unsafe in edition
@@ -17,6 +18,7 @@
 // No order in either: that is why `alias` and `export` sort before printing.
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::io::PipeWriter;
 use std::process::Child;
 
 // A background pipeline started with `&`. `a | b &` keeps both processes: each must be
@@ -41,6 +43,9 @@ pub struct Shell {
     pub jobs: Vec<Job>,               // Background jobs still running (or not yet reaped)
     pub interactive: bool,            // A person at a terminal: print job messages
     pub last_background_pid: Option<u32>, // $!: process ID of the newest background job
+    // None = output goes to the terminal. Some(pipe) inside $(...): commands write into the
+    // pipe instead, and expand::run_command_sub reads it (see exec::default_stdout)
+    pub capture: Option<PipeWriter>,
 }
 
 impl Shell {
@@ -56,6 +61,7 @@ impl Shell {
             jobs: Vec::new(),
             interactive: false,        // main sets it when stdin is a terminal
             last_background_pid: None, // No background job yet: $! is empty
+            capture: None,             // Output to the terminal
         }
     }
 
@@ -174,6 +180,7 @@ impl Shell {
     //   collections   .clone()   same variables and aliases
     //   exit_code     None       `exit` stops only the copy
     //   jobs          empty      a Child cannot be copied (`jobs | cat` lists nothing)
+    //   capture       try_clone  inside $(...) the copy writes into the same pipe
     // Not #[derive(Clone)]: Job is not Clone, and exit_code and jobs must differ anyway.
     // The current folder is not in Shell: run_builtin_isolated saves and restores it.
     pub fn subshell(&self) -> Shell {
@@ -187,6 +194,9 @@ impl Shell {
             jobs: Vec::new(),
             interactive: self.interactive,
             last_background_pid: self.last_background_pid,
+            // A pipe end is an open file: try_clone gives a second handle to the same pipe.
+            // ok(): if that fails (no free file descriptors), output goes to the terminal
+            capture: self.capture.as_ref().and_then(|pipe| pipe.try_clone().ok()),
         }
     }
 

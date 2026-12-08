@@ -66,6 +66,9 @@ pub enum WordPart {
     Plain(String),  // Unquoted text: ~ . * are expanded
     Quoted(String), // Text inside '' or "": taken as is
     Var(String),    // $NAME, ${NAME} or $? (unquoted or inside "")
+    // $(cmd): run cmd, put its output here. A List inside a Word: the type is recursive,
+    // which is fine because the Vecs in between put each level on the heap
+    CommandSub(List),
 }
 
 // > file, >> file, 2> file, ...      `> ~/out.txt` -> kind Out, target [Plain("~/out.txt")]

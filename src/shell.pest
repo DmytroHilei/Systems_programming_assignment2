@@ -7,7 +7,7 @@
 //     pipeline  ls | wc -l
 //      command  [assignments] words and redirects:   X=1 grep fn > f
 //       word    one argument, parts glued together:  a"b c"$D
-//        parts  plain  'single'  "double"  $variable
+//        parts  plain  'single'  "double"  $variable  $(command)
 //
 // PEG: `|` tries the choices in order and takes the first that fits, so a longer operator
 // must come before its prefix ("&&" before "&", "2>>" before "2>").
@@ -16,6 +16,7 @@
 //   ${ }  compound-atomic: no spaces skipped inside, inner rules still give pairs
 //   @{ }  atomic: no spaces skipped, one pair for the whole match
 //   _{ }  silent: matches, but gives no pair of its own
+//   !{ }  non-atomic: spaces are skipped again, even inside a ${ } or @{ } rule
 
 // The whole line: nothing (blank line) or a list, and nothing left over.
 // SOI/EOI = start/end of input. `ls |`: the | has no command after it, so it is left
@@ -44,23 +45,28 @@ redirect    = { redirect_op ~ word }
 redirect_op = { "2>>" | "2>" | "&>" | ">>" | ">" }
 
 // One argument: parts glued together with no space:  "a b"'c'$X is one word
-word = ${ (single_quoted | double_quoted | variable | plain)+ }
+word = ${ (single_quoted | double_quoted | command_sub | variable | plain)+ }
 
 // 'a $X'   everything as is, $X stays text
 single_quoted = @{ "'" ~ (!"'" ~ ANY)* ~ "'" }
-// "a $X"   text and variables
-double_quoted = ${ "\"" ~ (variable | double_text)* ~ "\"" }
-double_text   = @{ (!("\"" | variable) ~ ANY)+ }
+// "a $X $(cmd)"   text, variables and commands
+double_quoted = ${ "\"" ~ (command_sub | variable | double_text)* ~ "\"" }
+double_text   = @{ (!("\"" | "$(" | variable) ~ ANY)+ }
+
+// $(echo a; ls | wc -l)   a whole list inside, run later and replaced by its output.
+// `word` is ${ }, which skips no spaces: !{ } turns skipping back on for the inner list
+command_sub = !{ "$(" ~ list ~ ")" }
 
 // $NAME  ${NAME}  $? (last status)  $! (last background pid)
 // A "$" with no name after it is plain text: echo $ 5$ -> "$ 5$"
 variable = ${ "$" ~ ("{" ~ var_name ~ "}" | var_name) }
 var_name = @{ "?" | "!" | name }
 
-// Unquoted text, up to a space, quote, operator or $VAR:  ls  -la  *.rs  ~/x
-// `<` is not supported but still ends a word: `a<b` -> "unexpected '<'", not one word
-plain   = @{ (!(special | variable) ~ ANY)+ }
-special = _{ WHITESPACE | "\n" | "'" | "\"" | "|" | "&" | ";" | ">" | "<" }
+// Unquoted text, up to a space, quote, operator, $VAR or $(:  ls  -la  *.rs  ~/x
+// `<` is not supported but still ends a word: `a<b` -> "unexpected '<'", not one word.
+// `)` ends a word, so `$(echo a)` stops before the ")"
+plain   = @{ (!(special | variable | "$(") ~ ANY)+ }
+special = _{ WHITESPACE | "\n" | "'" | "\"" | "|" | "&" | ";" | ">" | "<" | ")" }
 
 // Skipped between the parts of normal rules. No newline: the parser gets one line at a
 // time, so a newline inside a line would be a mistake, not a space

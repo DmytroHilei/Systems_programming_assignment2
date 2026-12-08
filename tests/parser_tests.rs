@@ -152,6 +152,25 @@ fn assignments() {
     assert!(single("X = 1").assignments.is_empty());
 }
 
+// X=$(printf "a b" | wc -c; pwd)  ->  the value is one CommandSub holding a whole list.
+// "$(pwd)"  ->  [Quoted(""), CommandSub]: the empty Quoted part marks it as quoted.
+// echo a)b  ->  syntax error: `)` ends a word outside $(...).
+#[test]
+fn command_substitution() {
+    let cmd = single(r#"X=$(printf "a b" | wc -c; pwd)"#);
+    let inner = parse_ok(r#"printf "a b" | wc -c; pwd"#);
+    let expected = Word {
+        parts: vec![WordPart::CommandSub(inner)],
+    };
+    assert_eq!(cmd.assignments[0], ("X".to_string(), expected));
+
+    let quoted = &single(r#"echo "$(pwd)""#).words[1];
+    assert_eq!(quoted.parts[0], WordPart::Quoted(String::new()));
+    assert!(matches!(quoted.parts[1], WordPart::CommandSub(_)));
+
+    assert!(parse("echo a)b").is_err());
+}
+
 // echo 'a -> "missing closing '";  echo "a 'b' -> "missing closing \"";  echo '"' is fine.
 #[test]
 fn unclosed_quotes() {

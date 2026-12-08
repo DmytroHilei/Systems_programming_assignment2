@@ -219,12 +219,14 @@ fn build_assignment(pair: Pair<Rule>) -> (String, Word) {
 // word pair -> Word: its parts in order, with the quotes stripped.
 //   a"b c"'$d'$E   -> [Plain("a"), Quoted("b c"), Quoted("$d"), Var("E")]
 //   "$NOPE"        -> [Quoted(""), Var("NOPE")]    (see the double_quoted branch)
+//   $(pwd)         -> [CommandSub(List [pwd])]
 fn build_word(pair: Pair<Rule>) -> Word {
     let mut parts = Vec::new();
     for part in pair.into_inner() {
         match part.as_rule() {
             Rule::plain => parts.push(WordPart::Plain(part.as_str().to_string())),
             Rule::variable => parts.push(build_variable(part)),
+            Rule::command_sub => parts.push(build_command_sub(part)),
             Rule::single_quoted => {
                 let text = part.as_str();
                 // Cut off the ' at both ends (one byte each)
@@ -232,14 +234,19 @@ fn build_word(pair: Pair<Rule>) -> Word {
             }
             Rule::double_quoted => {
                 let inner: Vec<Pair<Rule>> = part.into_inner().collect();
-                // "" or "$X" (no text of its own): add an empty Quoted part, so an empty
-                // result stays one empty argument, like bash: printf [%s] "$NOPE" x -> [][x]
-                if inner.iter().all(|piece| piece.as_rule() == Rule::variable) {
+                // "" or "$X" (no text of its own): add an empty Quoted part, so the word
+                // counts as quoted: one argument, never split, even if empty, like bash:
+                //   printf [%s] "$NOPE" x -> [][x]
+                let has_text = inner
+                    .iter()
+                    .any(|piece| piece.as_rule() == Rule::double_text);
+                if !has_text {
                     parts.push(WordPart::Quoted(String::new()));
                 }
                 for piece in inner {
                     match piece.as_rule() {
                         Rule::variable => parts.push(build_variable(piece)),
+                        Rule::command_sub => parts.push(build_command_sub(piece)),
                         _ => parts.push(WordPart::Quoted(piece.as_str().to_string())),
                     }
                 }
@@ -257,6 +264,16 @@ fn build_variable(pair: Pair<Rule>) -> WordPart {
         .next()
         .expect("variable contains a var_name");
     WordPart::Var(name.as_str().to_string())
+}
+
+// command_sub pair -> CommandSub(list):   $(echo a; pwd) -> CommandSub(List [echo a] ; [pwd])
+// The inside is a normal list, so build_list does all the work.
+fn build_command_sub(pair: Pair<Rule>) -> WordPart {
+    let list = pair
+        .into_inner()
+        .next()
+        .expect("command_sub contains a list");
+    WordPart::CommandSub(build_list(list))
 }
 
 // redirect pair -> Redirect:   > out.txt -> { kind: Out, target: out.txt }

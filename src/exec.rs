@@ -15,7 +15,7 @@
 
 use std::env;
 use std::fs::{File, OpenOptions};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, PipeWriter, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command as Process, ExitStatus, Stdio};
 use std::thread;
@@ -132,8 +132,11 @@ fn run_single(cmd: &Expanded, shell: &mut Shell) -> Result<i32, ShellError> {
         return Ok(run_builtin_to(&cmd.argv, shell, redirs, None));
     }
     // The child gets the file itself as stdout/stderr and writes into it, not the shell.
-    //   None -> inherit() (the shell's terminal),  Some(file) -> Stdio::from(file)
-    let stdout = redirs.stdout.map_or(Stdio::inherit(), Stdio::from);
+    //   None -> the terminal (or the $(...) pipe),  Some(file) -> Stdio::from(file)
+    let stdout = match redirs.stdout {
+        Some(file) => Stdio::from(file),
+        None => default_stdout(shell)?,
+    };
     let stderr = redirs.stderr.map_or(Stdio::inherit(), Stdio::from);
     // Why a child: grep is another program, and exec (the only way to run one) replaces
     // the calling process. So spawn forks a copy of the shell and execs grep in the copy;
@@ -148,6 +151,7 @@ fn run_single(cmd: &Expanded, shell: &mut Shell) -> Result<i32, ShellError> {
 //
 //   ls > f     -> the file
 //   ls | wc    -> a buffer (Vec<u8>); start_piped passes it on into a pipe
+//   $(ls)      -> the $(...) pipe (shell.capture)
 //   ls         -> the terminal (ls is told so: names in a row, not one per line)
 fn run_builtin_to(
     argv: &[String],
@@ -160,17 +164,41 @@ fn run_builtin_to(
         Some(file) => Box::new(file),
         None => Box::new(io::stderr()),
     };
+    // Inside $(...): an own handle to the pipe. A clone, not a borrow of shell.capture,
+    // because run_builtin below also needs &mut shell
+    let capture = shell.capture.as_ref().map(PipeWriter::try_clone);
     // The last argument of run_builtin: is the output a terminal (for ls)
-    match (redirs.stdout, buffer) {
-        (Some(mut file), _) => run_builtin(argv, shell, &mut file, &mut err, false),
-        (None, Some(buffer)) => run_builtin(argv, shell, buffer, &mut err, false),
-        (None, None) => {
+    match (redirs.stdout, buffer, capture) {
+        (Some(mut file), _, _) => run_builtin(argv, shell, &mut file, &mut err, false),
+        (None, Some(buffer), _) => run_builtin(argv, shell, buffer, &mut err, false),
+        (None, None, Some(Ok(mut pipe))) => run_builtin(argv, shell, &mut pipe, &mut err, false),
+        (None, None, Some(Err(e))) => report(&ShellError::Io(argv[0].clone(), e), &mut err),
+        (None, None, None) => {
             let mut stdout = io::stdout();
             let tty = stdout.is_terminal(); // Asked first: the call below borrows stdout
             let status = run_builtin(argv, shell, &mut stdout, &mut err, tty);
             let _ = stdout.flush(); // Before the next program writes to the same terminal
             status
         }
+    }
+}
+
+// Where a program's stdout goes when there is no `>`:
+//   normal line   -> inherit(): the shell's own stdout (the terminal)
+//   inside $(...) -> a new handle to the capture pipe (each child needs its own; the
+//                    child's copy closes when it exits)
+//
+//   echo hi          -> terminal
+//   X=$(echo hi)     -> capture pipe -> run_command_sub reads "hi\n" -> X=hi
+fn default_stdout(shell: &Shell) -> Result<Stdio, ShellError> {
+    match &shell.capture {
+        Some(pipe) => {
+            let pipe = pipe
+                .try_clone()
+                .map_err(|e| ShellError::Io(String::from("$(...)"), e))?;
+            Ok(Stdio::from(pipe))
+        }
+        None => Ok(Stdio::inherit()),
     }
 }
 
@@ -208,7 +236,8 @@ fn run_piped(cmds: &[Expanded], shell: &Shell) -> Result<i32, ShellError> {
 //   1. stdin    = the baton; the first command gets the terminal (nothing if background)
 //   2. builtin  -> runs on a copy of the shell state; if not last, its output goes into a
 //                  buffer, and feed_pipe turns that into a pipe = the next baton
-//   3. program  -> stdout = a new pipe if not last, the screen if last (a redirect wins);
+//   3. program  -> stdout = a new pipe if not last, the screen (or the $(...) pipe) if
+//                  last; a redirect wins;
 //                  spawn it; the read end of its pipe = the next baton
 //   4. a command that cannot start is reported, the others still run (like bash)
 //
@@ -264,7 +293,7 @@ fn start_piped(cmds: &[Expanded], shell: &Shell, background: bool) -> Result<Sta
         // 3. Stdio::piped(): Rust makes a pipe; the child writes into it, and the read end
         //    is left in child.stdout
         let default_out = if is_last {
-            Stdio::inherit()
+            default_stdout(shell)?
         } else {
             Stdio::piped()
         };

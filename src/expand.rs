@@ -4,31 +4,37 @@
 //!
 //!   Command (AST) -> expand_aliases -> expand_word for every word -> Expanded
 //!                                       |- only unquoted text: ~ and ., then * ? glob
-//!                                       `- quotes or $X:       parts glued, no glob
+//!                                       |- $X or $(cmd), no quotes: glued, split at spaces
+//!                                       `- with quotes:        parts glued, one argument
 //! '$X' is never replaced: the parser already stored it as Quoted text.
 //!
 //! The whole file on one example (HOME=/home/user, current folder /home/user/proj,
 //! files src/main.rs and src/shell.rs, alias ll='ls -l', X="a b", NOPE not set):
 //!
-//!   N=$X ll ./src src/*.rs "$X" $NOPE '$X' > ~/out.txt
+//!   N=$X ll ./src src/*.rs "$X" $X $(echo c) $NOPE '$X' > ~/out.txt
 //!
 //!   ll            -> ls -l                                  expand_aliases
 //!   ./src         -> "/home/user/proj/src"                  expand_dot
 //!   src/*.rs      -> "src/main.rs" "src/shell.rs"           glob
-//!   "$X"          -> "a b"                                  one argument
+//!   "$X"          -> "a b"                                  quoted: one argument
+//!   $X            -> "a" "b"                                unquoted: split at the space
+//!   $(echo c)     -> "c"                                    run_command_sub
 //!   $NOPE         -> nothing                                empty, no quotes
 //!   '$X'          -> "$X"                                   single quotes: as is
-//!   N=$X          -> assignment ("N", "a b")
+//!   N=$X          -> assignment ("N", "a b")                never split
 //!   > ~/out.txt   -> redirect (Out, "/home/user/out.txt")   expand_tilde
 //!
-//!   argv = ["ls", "-l", "/home/user/proj/src", "src/main.rs", "src/shell.rs", "a b", "$X"]
+//!   argv = ["ls", "-l", "/home/user/proj/src", "src/main.rs", "src/shell.rs", "a b", "a", "b",
+//!           "c", "$X"]
 
 use std::env;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::thread;
 
-use crate::ast::{Command, RedirectKind, Word, WordPart};
+use crate::ast::{Command, List, RedirectKind, Word, WordPart};
 use crate::error::ShellError;
+use crate::exec::run_list;
 use crate::parser::parse;
 use crate::shell::Shell;
 
@@ -48,7 +54,7 @@ pub struct Expanded {
 // Workflow:
 //   1. aliases on the first word
 //   2. words         each -> 0, 1 or many strings    ls *.rs $NOPE  -> ls a.rs b.rs
-//   3. assignments   each -> exactly one string      X=*.rs keeps the *, X=$Y -> Y's value
+//   3. assignments   each -> exactly one string      X=*.rs keeps the *, X=$(ls) not split
 //   4. redirects     each -> must be one string      > *.rs with two matches -> error
 pub fn expand_command(cmd: &Command, shell: &Shell) -> Result<Expanded, ShellError> {
     let cmd = expand_aliases(cmd, shell)?;
@@ -60,7 +66,7 @@ pub fn expand_command(cmd: &Command, shell: &Shell) -> Result<Expanded, ShellErr
     // 3. One string even with spaces or a *, like bash
     let mut assignments = Vec::new();
     for (name, value) in &cmd.assignments {
-        assignments.push((name.clone(), expand_parts(value, shell)));
+        assignments.push((name.clone(), expand_parts(value, shell)?));
     }
 
     // 4. Not exactly one string -> "ambiguous redirect"
@@ -144,39 +150,82 @@ fn parse_alias(name: &str, value: &str) -> Result<Command, ShellError> {
 }
 
 // One word -> zero or more strings.
-//   only unquoted text   -> expand_plain (~ . glob)    *.rs    -> a.rs b.rs
-//   quotes or $          -> parts glued, no glob       "*".rs  -> *.rs
-//   empty result         -> unquoted: no argument, quoted: one empty argument
+//   only unquoted text   -> expand_plain (~ . glob)          *.rs    -> a.rs b.rs
+//   with quotes          -> parts glued, one argument        "*".rs  -> *.rs
+//   $X or $(cmd), no ""  -> parts glued, split at spaces and newlines, like bash
 //
 //   [Plain("~/x")]              -> ["/home/user/x"]
-//   [Quoted("a "), Var("X")]    -> ["a a b"]          glued: one argument
-//   [Var("NOPE")]               -> []                 $NOPE: gone
+//   [Quoted("a "), Var("X")]    -> ["a a b"]          quoted: one argument
+//   [Var("X")]                  -> ["a", "b"]         $X: split
+//   [CommandSub(printf "1\n2")] -> ["1", "2"]         $(...): split the same way
+//   [Var("NOPE")]               -> []                 $NOPE: nothing left after the split
 //   [Quoted(""), Var("NOPE")]   -> [""]               "$NOPE": one empty argument
 fn expand_word(word: &Word, shell: &Shell) -> Result<Vec<String>, ShellError> {
     if let [WordPart::Plain(text)] = word.parts.as_slice() {
         return expand_plain(text, shell);
     }
-    let text = expand_parts(word, shell);
+    let text = expand_parts(word, shell)?;
     // matches!: does p fit the pattern; any(): is it true for some part
     let quoted = word.parts.iter().any(|p| matches!(p, WordPart::Quoted(_)));
-    if text.is_empty() && !quoted {
-        return Ok(Vec::new());
+    if quoted {
+        return Ok(vec![text]);
     }
-    Ok(vec![text])
+    // split_whitespace: pieces between runs of spaces, tabs and newlines; "" -> no pieces
+    Ok(text.split_whitespace().map(String::from).collect())
 }
 
-// Glues the parts of a word into one string, $VARs replaced. No globbing.
+// Glues the parts of a word into one string, $VARs and $(...)s replaced. No globbing.
 //   [Plain("v"), Var("X"), Quoted(".txt")]  with X=1  ->  "v1.txt"
 // Used for words with quotes or $, and for assignment values.
-fn expand_parts(word: &Word, shell: &Shell) -> String {
+fn expand_parts(word: &Word, shell: &Shell) -> Result<String, ShellError> {
     let mut text = String::new();
     for part in &word.parts {
         match part {
             WordPart::Plain(s) | WordPart::Quoted(s) => text.push_str(s),
             WordPart::Var(name) => text.push_str(&lookup_var(name, shell)),
+            WordPart::CommandSub(list) => text.push_str(&run_command_sub(list, shell)?),
         }
     }
-    text
+    Ok(text)
+}
+
+// $(cmd) -> what cmd printed, without the newlines at the end (like bash).
+// cmd runs on a copy of the shell (like bash's subshell): `$(cd /tmp; X=1)` changes
+// nothing here.
+//
+// Workflow:
+//   1. make a pipe; a thread reads it until end of file (more than ~64 KiB of output
+//      would block the writer forever if nobody read while cmd runs)
+//   2. run the list on a copy whose capture is the pipe's write end: every program and
+//      builtin in it writes there instead of the terminal (exec::default_stdout)
+//   3. drop the copy: the shell's last write end closes. When the programs have exited
+//      too, the thread sees end of file and returns the bytes
+//   4. put the folder back (`$(cd /tmp)` must not move the shell), cut the newlines
+//
+//   $(printf "a\nb\n")  -> pipe gets "a\nb\n" -> "a\nb"
+//   $(cd /; pwd)        -> "/"   and the shell is still in its own folder
+fn run_command_sub(list: &List, shell: &Shell) -> Result<String, ShellError> {
+    let (mut reader, writer) = io::pipe().map_err(|e| ShellError::Io(String::from("$(...)"), e))?;
+    // 1. move: the thread owns the read end. It returns the bytes through join()
+    let output = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = reader.read_to_end(&mut bytes); // An error just ends the output early
+        bytes
+    });
+
+    let cwd = env::current_dir().ok(); // None if the folder was deleted
+    let mut copy = shell.subshell();
+    copy.capture = Some(writer); // 2.
+    run_list(list, &mut copy); // Its $? is the copy's, the shell's $? stays
+    drop(copy); // 3. Without this the thread would wait for our write end forever
+
+    if let Some(dir) = cwd {
+        let _ = env::set_current_dir(dir); // 4.
+    }
+    let bytes = output.join().expect("the reader thread does not panic");
+    // from_utf8_lossy: output that is not UTF-8 gets a replacement character
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.trim_end_matches('\n').to_string())
 }
 
 // Unquoted text -> ~ and . first, then a glob if it has * or ?.
